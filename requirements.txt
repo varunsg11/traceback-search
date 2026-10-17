@@ -1,0 +1,10 @@
+# Planned dependencies (unpinned until the environment is set up on HPRC)
+numpy
+scipy
+datasets
+bm25s
+pyserini
+sentence-transformers
+faiss-cpu
+requests
+tqdm

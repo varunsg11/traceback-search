@@ -1,0 +1,27 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Data, indexes and run outputs (large; re-created from scripts)
+data/*
+!data/.gitkeep
+indexes/
+runs/
+
+# LaTeX build files (proposal.pdf stays tracked)
+*.aux
+*.log
+*.out
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.synctex.gz
+build.out
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
