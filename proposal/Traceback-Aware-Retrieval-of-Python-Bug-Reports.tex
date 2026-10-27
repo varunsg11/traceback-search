@@ -1,0 +1,69 @@
+% CSCE 670 (Fall 2026) project proposal -- prototype project.
+\pdfoutput=1
+% ACL 2023 style files (acl2023.sty, acl_natbib.bst) from https://2023.aclweb.org/calls/style_and_formatting/
+\documentclass[11pt]{article}
+
+% Final (non-review) version: no "review" option.
+\usepackage{acl2023}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+
+\newcommand{\question}[1]{\vspace{3pt}\noindent\textbf{#1}\par\vspace{1pt}\noindent\ignorespaces}
+
+\title{Traceback-Aware Retrieval of Python Bug Reports\\[2pt]
+\normalsize CSCE 670 Project Proposal (Prototype)}
+
+\author{Varun Sadashive Gowda \\ NetID: varunsg11 \And
+        Daivik Sujay Rao \\ NetID: Daivikrao \AND
+        Surya Venkata Naga Sai Vignesh Guturu \\ NetID: saiguturu \And
+        Shri Harish Saravanan \\ NetID: shriharish}
+
+\begin{document}
+\maketitle
+
+\question{Q1. What is exactly the function of your tool? That is, what will it do?}
+We will build a search engine for Python crashes. A developer pastes the traceback their program printed, and the tool returns GitHub issues from about 60 popular Python libraries that report the same failure, ranked by how closely their tracebacks match the query. For each issue it shows the merged pull request that fixed it, when there is one, and the earliest release that contains the fix. The tool will run as a web page, as a search command, and as a command-line wrapper that runs a script and, if the script crashes, searches for its traceback.
+
+\question{Q2. Why would we need such a tool and who would you expect to use it and benefit from it?}
+When a program crashes inside a third-party library, the bug may already be reported in that library's issue tracker, but finding the report is slow. A traceback contains file paths and line numbers that differ between machines, and its message can contain memory addresses and other run-specific values, so a keyword search on the pasted text mixes these tokens with the informative ones. The author of StacerBot makes a similar observation: general search engines are not very helpful for finding pages with similar stack traces~\citep{alamin2022stacerbot}. The relevant report may also sit in a different project from the one whose code raised the error. Our users are Python developers who hit errors inside the libraries they depend on. Library maintainers could benefit too, since a user who finds the existing report has no reason to file a duplicate.
+
+\question{Q3. Does this kind of tool already exist? If similar tools exist, how is your tool different from them? Would people care about the difference? How hard is it to build such a tool? What is the challenge?}
+Related work falls into three groups. (i) \emph{Duplicate bug-report retrieval} ranks the reports of a single tracker by their text~\citep{runeson2007duplicate,sun2011towards}. (ii) \emph{Crash-report deduplication} compares stack traces within one product's crash reports. ReBucket clusters Microsoft Windows Error Reporting crashes by call-stack similarity~\citep{dang2012rebucket}, TraceSim combines TF-IDF, Levenshtein distance and machine learning~\citep{vasiliev2020tracesim}, S3M learns a siamese similarity with a biLSTM encoder~\citep{khvorov2021s3m}, and GPTrace groups crashes found by fuzzing using LLM embeddings~\citep{herter2025gptrace}. (iii) StacerBot searches Stack Overflow posts with a full stack trace; its author reports queries taking up to 50 seconds on a server with 300\,GB of RAM~\citep{alamin2022stacerbot}. GitHub's own issue search takes keyword queries. Our tool will differ in three ways: it will search issue trackers \emph{across} projects, score the \emph{structure} of the traceback rather than its raw text, and follow each issue to its \emph{fix and release}. We expect the last point to matter most to users, because a developer who hits a library bug needs to know which release fixes it. The challenges we expect are that tracebacks pasted into issues come in several forms (plain CPython, IPython/Jupyter, chained exceptions, Markdown quoting, truncated output), that frames from the reporter's own code differ between users and should not drive the match, and that not every issue is linked to the pull request that fixed it.
+
+\question{Q4. How do you plan to build it? You should mention the data you will use and the core algorithm that you will implement.}
+\emph{Data.} Using the GitHub REST API, we will crawl the issues, the merged pull requests and the comments that mark duplicates for about 60 popular Python repositories (e.g., NumPy, pandas, scikit-learn, requests, pytest, Transformers). The BigCode dump of about 31 million GitHub issue threads~\citep{bigcode2022issues} is a fallback.
+\emph{Core algorithm,} in five steps.
+(1)~\emph{Parsing and normalization.} We extract every traceback from an issue's title and body, including IPython output and chained exceptions, and turn it into an exception type, a message and a sequence of frames. Each frame becomes a module and function name, e.g.\ \texttt{pandas.core.indexing:\_getitem\_axis}, labeled as library, standard-library or user code. Line numbers, absolute paths and user-code frames are dropped, and numbers and addresses are removed from messages.
+(2)~\emph{Candidate retrieval.} Three rankings: BM25~\citep{robertson2009bm25} over the raw title and body words, BM25 over the normalized traceback tokens (exception type, message words, frames), both with sparse matrices as in \texttt{bm25s}~\citep{lu2024bm25s}, and E5 dense retrieval~\citep{wang2022e5} over the title and body.
+(3)~\emph{Traceback similarity} on the candidates. Each frame is weighted by its distance to the exception and by its rarity in the corpus (IDF); two frame sequences are compared with a weighted edit distance in the spirit of TraceSim; the score also counts exception-type agreement and message-word overlap.
+(4)~\emph{Fusion.} Reciprocal rank fusion~\citep{cormack2009rrf} of all rankings, and a learned combination with LambdaMART~\citep{burges2010ranknet} trained on the dev split.
+(5)~\emph{Fix linking.} A merged pull request whose title or body uses one of GitHub's closing keywords (e.g., ``fixes \#N'') is linked to issue \#N. In a local clone of the repository, \texttt{git tag --contains} on the pull request's merge commit gives the earliest release that includes the fix. Issues without a linked pull request are reported as unknown.
+
+\question{Q5. What existing resources can you use?}
+The GitHub REST API and the BigCode issues dump for data; the \texttt{bm25s} design for sparse BM25; sentence-transformers with E5 for dense retrieval; LightGBM for LambdaMART; \texttt{git} for release lookups; Gradio for the web page; and the published descriptions of TraceSim and S3M. The code will live in a private GitHub repository shared with the TA and the instructor.
+
+\question{Q6. How will you demonstrate the usefulness of your tool?}
+\emph{Offline evaluation.} When a user with write access to a repository comments ``Duplicate of \#N'' on an issue, GitHub marks that issue as a duplicate of \#N. Each such issue gives a query (its traceback) and a relevant set (issue \#N and any other issue marked as its duplicate). We will split these pairs by time, use the oldest 30\% to tune the similarity weights and train LambdaMART, and report MRR, Recall@1/10 and nDCG@10 on the rest, with a paired Wilcoxon signed-rank test against BM25 on the raw text. Baselines are GitHub's issue search, BM25 on the raw text and dense retrieval alone. Ablations remove normalization, frame weighting, alignment and the traceback similarity one at a time. We will also hand-check the fixed-in release for about 50 issues.
+\emph{User study.} About five classmates resolve five real crashes, once with our tool and once with their usual search, and we compare the time each takes to reach the fix.
+\emph{Live demo.} We run a script that crashes inside a library; the wrapper catches the crash, and the page shows the matching issue, the fix and the release to upgrade to.
+
+\question{Q7. A rough timeline to show when you expect to finish what. List a couple of milestones.}
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}\setlength{\topsep}{2pt}
+\item \textbf{Oct 18--25:} crawler, traceback parser, duplicate test set. \emph{M1: corpus crawled and parsed, test set built.}
+\item \textbf{Oct 26--Nov 4:} BM25, dense retrieval and traceback similarity; first web page. \emph{M2: end-to-end search on the test set.}
+\item \textbf{Nov 5--14:} fusion, fix linking, evaluation and ablations. \emph{M3: all result tables.}
+\item \textbf{Nov 15--22:} user study, command-line wrapper, slides.
+\item \textbf{Nov 23--Dec 2:} presentation with a live demo. \textbf{Dec 5:} final report (\emph{M4}).
+\end{itemize}
+
+\section*{Acknowledgements}
+We thank the maintainers of the open-source Python projects whose public GitHub issue trackers make this work possible.
+
+\bibliographystyle{acl_natbib}
+\bibliography{references}
+
+\end{document}

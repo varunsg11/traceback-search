@@ -1,98 +1,99 @@
 # Research notes: how we picked the project (Oct 17, 2026)
 
-## What the course asks for (Week 5 slides, pp. 60–76)
+## What the course asks for (Week 5 slides, pp. 60–70)
 - Teams of 3–4. Three options: a **prototype** (search engine or recommender), a **research** project, or a **survey**.
+  The topic is our choice as long as it fits the course themes.
 - **Proposal** (2%): due Oct 17, 11:59pm CT. ACL 2023 template, at most 2 pages plus references, all names and NetIDs.
   One teammate submits it on Canvas.
 - **Presentation** (9%): Nov 23, Nov 30, Dec 1, Dec 2 on Zoom, 8–10 min per group.
 - **Report** (9%): Dec 5. Prototype 3–5 pp, research or survey 6–8 pp, ACL format.
-- **Research questions** (p. 66):
-  1. The research question.
-  2. Why it's interesting.
-  3. Prior work and what's still unknown.
-  4. A method sketch.
-  5. Evaluation.
-  6. A timeline with milestones.
-- **Research extras** (p. 67):
-  - Build on a recent top-venue paper (SIGIR, WWW, KDD, WSDM, RecSys, ACL, EMNLP, NAACL), ideally one with code.
-  - Contribute **one clean insight**. We don't need to show an improvement, but we must report key findings.
-  - Code on GitHub, public or private and shared with the TA and the instructor, with a detailed README.
-- **Suggestions** (p. 70): make clear what we add beyond existing work ("we evaluate what you add, rather than what you use"),
-  keep a sharp focus, and use an LLM as a data augmenter or judge if data is thin (slides 71–73).
-- **Course themes:**
-  - Search: Boolean retrieval, TF-IDF/BM25, PageRank/HITS, evaluation, learning to rank.
-  - Recommendation: collaborative filtering, matrix factorization, BPR.
-  - Neural: word2vec, DPR, BERT, ColBERT.
-  - LLMs: RAG, LLM ranking and recommendation, agentic search.
+- **Prototype proposal questions** (p. 64):
+  1. What exactly does the tool do?
+  2. Why do we need it, and who would use it and benefit from it?
+  3. Does it already exist? If so, how is ours different, would people care, how hard is it to build, and what's the challenge?
+  4. How will we build it (data and core algorithm)?
+  5. What existing resources can we use?
+  6. How will we demonstrate that it's useful?
+  7. A timeline with milestones.
+- **Prototype requirements** (p. 65):
+  - Non-trivial data: an API, a downloaded collection or a crawler. Writing 3 queries and 10 sentences doesn't count.
+  - A 3–4 minute live demo in the final presentation.
+- **Suggestions** (p. 70):
+  - Make clear what we add beyond existing work ("we evaluate what you add, rather than what you use").
+  - Keep a sharp focus.
+  - Use an LLM as a data augmenter if data is thin.
+- **Slide topics so far** (Weeks 1–9):
+  - Boolean retrieval, wildcard queries (B-tree, permuterm), stemming, spelling correction (extra material);
+  - BM25, Rocchio, PageRank/HITS, evaluation (incl. MRR);
+  - learning to rank (incl. LambdaMART);
+  - recommenders;
+  - embeddings (incl. fastText), bi-encoders vs cross-encoders.
 
-## Ideas we considered
-| | Idea | Type | Upside | Main risk |
-|---|---|---|---|---|
-| A | Add a BM25 or dense `search` tool to DCI-Agent-Lite (grep-based agentic search) | Research | Builds on the instructor's own paper ([arXiv 2605.05242](https://arxiv.org/abs/2605.05242), NeurIPS'26), which is the example repo on the research slide. Its RQ3 shows low recall (28.0 vs 56.7) but better localization (48.4 vs 21.7). The paper has no hybrid tool, no open-model backbone and no vocabulary-mismatch analysis. | Heavy infrastructure. Small open models on HPRC may score near zero on long bash-agent runs (Search-R1 + BM25 gets 3.86% on BrowseComp-Plus), and we have no API budget. |
-| **B** | **Citation-graph personalized PageRank reranking on LitSearch** | **Research** | No GPU or API needed for the core method. Ties to Weeks 2, 3, 4, 8 and 9. The citation graph ships with the data. Matches the instructor's interest in scientific text plus graph signals. | Average gains may be small. That's acceptable, because findings are what's required. |
-| C | Aggie course finder: semantic search, collaborative filtering and prerequisite PageRank over the TAMU catalog and anex.us grades | Prototype | Strong live demo; 3–5 pp report. Existing tools ([AggieSB+](https://chromewebstore.google.com/detail/glckdcnecomhlmlegmjdceblibmaljpm), [AgRate](https://chromewebstore.google.com/detail/bckpmobgaebkjnfpmbfocaliamlofcce), anex.us) only show grades and ratings. | Crawling and UI work; less research credit |
-| D | Survey: LLMs as evaluators for search and recommendation | Survey | Lowest risk | Lowest ceiling, and a crowded topic ([2412.05579](https://arxiv.org/abs/2412.05579), [2503.19092](https://arxiv.org/abs/2503.19092)) |
+## How we got here
+- **First topic:** a research project on citation-graph personalized PageRank over LitSearch (EMNLP 2024).
+  That proposal and its notes are in git commit `fb35fcb`.
+- **Why we moved:** we wanted a niche topic with a real use case that we could demo live.
+- **What we compared** (Oct 17): five research ideas, then about 19 prototype ideas, checking for existing tools for each.
 
-Ideas we dropped:
-- **Lyric "vibe" search:** too close to the HW domain, and [AIMS](https://www.aimsapi.com/blog/lyrics-search-by-aims-find-music-by-lyrical-topics-sentiment) already does it.
-- **Advisor finder:** ApexApply and a recent preprint already do it.
-- **Survey of agentic search:** at least four surveys from 2025 already exist (2508.05668, 2510.16724, 2509.06733, 2508.12752).
-- **Search-R1 retraining:** needs several A100s.
+| Idea | Why it was dropped or kept |
+|---|---|
+| Hubness of dense retrievers on LitSearch (research) | New, but not a prototype; no demo |
+| Equation search for ML papers | Math-only engines exist (MathWebSearch, Tangent, zbMATH) |
+| Tip-of-the-tongue paper finder | Ai2 Paper Finder has a known-paper mode |
+| OCR-tolerant search over historical Texas newspapers | Most original, but heaviest data work |
+| Recall matcher for purchase histories | Strong, but less IR depth |
+| Fake-review checker (Fakespot shut down July 2025) | Labels only from Yelp's filter; Amazon has none |
+| Look-through news for fund holdings | N-PORT holdings lag about 60 days; noisy evaluation |
+| Theme search for stocks | AlphaSense and Valyu cover it (paid); noisy evaluation |
+| **Traceback search over GitHub issues** | **Picked:** every developer has the problem, labels come free from duplicate marks, and the demo is a single paste |
 
-**Picked B.** The team has HPRC access but wants no paid APIs, and B is the best risk-to-reward research option under that constraint.
+- **Ideas we found already done:**
+  - embedding-instruction sensitivity (arXiv 2605.22544, 2610.10508);
+  - conference program recommenders (Scholar Inbox);
+  - Hugging Face dataset search (librarian-bots Spaces);
+  - hallucinated-citation checkers (GPTZero, CiteTracer, RefChecker);
+  - daycare inspection search;
+  - ghost-job detectors;
+  - Kubernetes explainers (k8sgpt).
+- **A narrower option we kept in reserve:** restrict to the GPU/ML stack (PyTorch, CUDA, vLLM, flash-attention) and add
+  environment-aware ranking that uses the `collect_env` output.
+  - vLLM's bug template has a "Your current environment" section for it.
+  - cuda-doctor checks a local setup but doesn't search issues.
 
-## LitSearch facts (checked against the paper, arXiv 2407.18940 / EMNLP 2024)
-- **Questions:** 597 in total.
-  - 351 are inline-citation questions, rewritten by GPT-4 from citation sentences.
-  - 246 are written by the papers' own authors.
-  - 155 are broad (at most 20 fitting papers) and 442 specific (at most 5).
-- **Corpus:** 64,183 papers from S2ORC (2024-03-26): 59,383 from the ACL Anthology and 4,807 from ICLR.
-- **Hugging Face `princeton-nlp/LitSearch` configs:**
-  - `query`: `query_set`, `query`, `specificity`, `quality`, `corpusids`.
-    The `query_set` values are `inline_acl`, `inline_nonacl`, `manual_acl` and `manual_iclr`.
-  - `corpus_clean`: `corpusid`, `title`, `abstract`, **`citations`** (outgoing citation IDs), `full_paper`.
-  - `corpus_s2orc`.
-- **Average Recall@5 on specific questions** (Table 3):
+## Related work (checked Oct 17)
+- **Duplicate bug-report retrieval inside one tracker:**
+  - Runeson, Alexandersson & Nyholm, ICSE 2007 (NLP);
+  - Sun, Lo, Khoo & Jiang, ASE 2011 (BM25F-based).
+- **Crash and stack-trace similarity inside one product:**
+  - ReBucket: Dang, Wu, Zhang, Zhang & Nobel, ICSE 2012. Windows Error Reporting, five Microsoft products, average F-measure about 0.88.
+  - TraceSim: Vasiliev et al., arXiv 2009.12590. TF-IDF + Levenshtein + ML, JetBrains crash reports.
+  - S3M: Khvorov et al., arXiv 2103.10526. Siamese biLSTM.
+  - GPTrace: Herter et al., arXiv 2512.01609, to appear at ICSE'26. LLM embeddings for deduplicating fuzzing crashes.
+  - Not to be confused with a second "TraceSim" (Rodrigues et al., an alignment method in a journal); check before citing.
+- **Stack-trace search over Q&A:** StacerBot (Md Abdullah Al Alamin, arXiv 2209.14422). It searches Stack Overflow with a
+  full trace, takes up to 50 s per query on a 300 GB RAM server, and says ordinary search engines are "not very helpful"
+  for this.
+- **Tools seen in search but not checked in detail:**
+  - `fixedin`: an npm CLI that maps an error to an upstream issue and the release that fixes it, with keyword matching;
+  - Sentry, which groups only your own app's crashes.
+- **IR building blocks:**
+  - BM25 (Robertson & Zaragoza 2009) and bm25s (Lù 2024, arXiv 2407.03618);
+  - E5 (arXiv 2212.03533);
+  - RRF (Cormack et al., SIGIR 2009);
+  - LambdaMART (Burges, MSR-TR-2010-82);
+  - Needleman–Wunsch alignment (1970).
 
-  | Method | Recall@5 |
-  |---|---|
-  | BM25 | 50.0 |
-  | GTR-T5-large | 39.6 |
-  | Instructor-XL | 52.3 |
-  | E5-large-v2 | 56.2 |
-  | GritLM-7B | 74.8 |
-  | GPT-4o rerank over BM25 | 68.0 |
-  | GPT-4o one-hop over BM25 | 68.6 |
-  | GPT-4o rerank over GritLM | 79.2 |
-  | GPT-4o one-hop over GritLM | 77.0 |
+## Facts checked
+- **GitHub duplicate marking:** a comment "Duplicate of #N" by someone with write access creates a timeline entry
+  "marked this as a duplicate of #N". It can be undone, which adds an "unmarked" event.
+- **BigCode `the-stack-github-issues`:**
+  - About 31M rows; gated on Hugging Face.
+  - Each row concatenates a conversation and masks comment authors.
+  - Released Dec 2022 with SantaCoder.
 
-- **One-hop method:**
-  - Take the top m=50 seed papers.
-  - Interleave each seed with the papers it cites (cited direction only), skip duplicates and cap the list at n=200.
-  - GPT-4o reranks the list listwise.
-  - On ACL-sourced specific questions with BM25, one-hop gets 71.2 vs 59.8 for plain reranking.
-  - With GritLM, one-hop is worse than plain reranking. The authors guess the targets are already in the top results.
-- **Search engines** (Table 7, R@5 on 80 specific questions, inline / author-written):
-
-  | Engine | Inline | Author-written |
-  |---|---|---|
-  | Google Search | 23.1 | 62.5 |
-  | Google Scholar | 20.5 | 17.5 |
-  | Elicit | 23.1 | 17.5 |
-
-  Overall they trail the best dense retriever by up to 32 points.
-- **What the paper doesn't cover:** no PageRank and no graph-based scoring anywhere. Citations are used only for one-hop candidate expansion.
-
-## Related work to position against
-- **Structural reranking on similarity graphs:**
-  - Kurland & Lee, SIGIR 2005: PageRank without hyperlinks.
-  - MacAvaney et al., CIKM 2022: GAR, adaptive reranking with a corpus graph ([2208.08942](https://arxiv.org/abs/2208.08942)).
-- **Citations used at training time:** SPECTER (ACL 2020) and SciNCL (EMNLP 2022).
-- **Citation recommendation:** Färber & Jatowt, IJDL 2020 (survey).
-- **Scientific paper retrieval with LLMs:** SemRank, Zhang et al., Findings of EMNLP 2025 ([2505.21815](https://arxiv.org/abs/2505.21815)). It uses concept indexes, not citations.
-- An extended web search (Oct 17) found no work that evaluates citation-graph propagation or PPR on LitSearch.
-
-## Open questions to settle in week 1
-- Share of gold papers that have at least one in-corpus citing paper, and their in-degree and out-degree. This decides how much the graph *can* help.
-- Whether `quality` should filter questions, as in the paper's setup. Check the LitSearch repo's eval script.
-- GritLM-7B encoding time for 64K abstracts on a Grace A100. E5-large-v2 is the fallback.
+## Open questions for week 1
+- Which repos in `configs/repos.txt` use GitHub Issues for bugs, and what share of their issues contain a parseable traceback?
+- The exact REST timeline event names for duplicates and closing pull requests, and how to find the earliest release tag
+  that contains a commit (compare API).
+- How many duplicate pairs we get per repo, and whether both issues in a pair have tracebacks. This sets the test-set size.
+- How often the "original" issue lives in a different repo from the duplicate (cross-repo duplicates).

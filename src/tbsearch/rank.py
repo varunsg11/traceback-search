@@ -1,0 +1,194 @@
+"""Candidate retrieval and reranking.
+
+For a query (a pasted traceback, optionally with surrounding text):
+1. candidates: top-N from BM25 on raw words, BM25 on traceback tokens and (if built) E5;
+2. tbsim: every candidate that has a traceback is rescored with traceback_similarity();
+3. fusion: reciprocal rank fusion (Cormack et al. 2009) of the available rankings.
+Searcher.rankings() returns every ranking (for evaluation and ablations);
+Searcher.search() returns the fused top-k with metadata and fix information.
+"""
+# Written with help from Claude (AI assistant).
+from __future__ import annotations
+
+import json
+import pickle
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import numpy as np
+
+from . import config, tbparse
+from .bm25 import BM25, tokenize
+from .fixlink import load_fixes
+from .similarity import FrameIDF, SimParams, traceback_similarity
+
+RRF_K = 60
+ABLATIONS = {
+    "tbsim_nonorm": {"normalized": False},
+    "tbsim_uniform": {"weighting": "uniform"},
+    "tbsim_set": {"match": "set"},
+}
+
+
+def rrf(rankings: list[list[int]], k: int = RRF_K) -> list[tuple[int, float]]:
+    scores: dict[int, float] = {}
+    for ranking in rankings:
+        for rank, doc in enumerate(ranking, start=1):
+            scores[doc] = scores.get(doc, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda x: (-x[1], x[0]))
+
+
+@dataclass
+class Hit:
+    rank: int
+    id: str
+    title: str
+    url: str
+    state: str
+    state_reason: str | None
+    score: float
+    components: dict = field(default_factory=dict)
+    fix: dict | None = None
+
+
+class Searcher:
+    def __init__(self, name: str = "default", use_dense: bool = True, n_candidates: int = 100,
+                 params: SimParams | None = None, device: str | None = None):
+        self.dir = config.INDEXES / name
+        cfg_path = self.dir / "config.json"
+        if not cfg_path.exists():
+            raise SystemExit(f"no index at {self.dir}; run `tbsearch index` first")
+        self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.known = frozenset(self.cfg.get("known_packages", []))
+        with open(self.dir / "meta.jsonl", encoding="utf-8") as f:
+            self.meta = [json.loads(line) for line in f]
+        self.pos = {m["id"]: i for i, m in enumerate(self.meta)}
+        self.bm25_raw = BM25.load(self.dir / "bm25_raw")
+        self.bm25_tb = BM25.load(self.dir / "bm25_tb")
+        with open(self.dir / "segments.pkl", "rb") as f:
+            self.segments = [[tbparse.Segment.from_dict(s) for s in segs] for segs in pickle.load(f)]
+        idf = json.loads((self.dir / "idf.json").read_text(encoding="utf-8"))
+        self.idf = {"normalized": FrameIDF.from_dict(idf["normalized"]),
+                    "raw": FrameIDF.from_dict(idf["raw"])}
+        self.dense = None
+        if use_dense and (self.dir / "dense.npy").exists():
+            self.dense = np.load(self.dir / "dense.npy").astype(np.float32)
+            self._model_name, self._model, self._device = self.cfg["dense_model"], None, device
+        self.n_candidates = n_candidates
+        self.params = params or SimParams()
+        self.fixes = load_fixes()
+
+    # --- query side ---------------------------------------------------------------------
+    def parse_query(self, text: str) -> list[tbparse.Segment]:
+        segs = tbparse.extract(text)
+        tbparse.normalize(segs, self.known)
+        return segs
+
+    def _dense_scores(self, text: str) -> np.ndarray:
+        if self._model is None:
+            from sentence_transformers import SentenceTransformer
+
+            self._model = SentenceTransformer(self._model_name, device=self._device)
+        q = self._model.encode(["query: " + text[:2000]], normalize_embeddings=True,
+                               convert_to_numpy=True)[0]
+        return self.dense @ q.astype(np.float32)
+
+    def _tbsim(self, qsegs, cands, params: SimParams) -> list[tuple[int, float, dict]]:
+        idf = self.idf["normalized" if params.normalized else "raw"]
+        out = []
+        for c in cands:
+            dsegs = self.segments[c]
+            if not dsegs:
+                continue
+            s = traceback_similarity(qsegs, dsegs, idf, params)
+            if s["score"] > 0:
+                out.append((c, s["score"], s))
+        out.sort(key=lambda x: (-x[1], x[0]))
+        return out
+
+    def rankings(self, text: str, exclude: set[int] | None = None, ablations: bool = False,
+                 qsegs: list[tbparse.Segment] | None = None) -> tuple[dict[str, list[int]], dict]:
+        """All rankings for one query plus per-candidate component scores."""
+        exclude = exclude or set()
+        n = self.n_candidates
+        qsegs = self.parse_query(text) if qsegs is None else qsegs
+        ranked: dict[str, list[tuple[int, float]]] = {}
+        ranked["bm25_raw"] = self.bm25_raw.topk(tokenize(text), n, exclude)
+        if qsegs:
+            ranked["bm25_tb"] = self.bm25_tb.topk(tbparse.tb_tokens(qsegs), n, exclude)
+        if self.dense is not None:
+            s = self._dense_scores(text)
+            if exclude:
+                s[list(exclude)] = -np.inf
+            top = np.argsort(-s)[:n]
+            ranked["dense"] = [(int(i), float(s[i])) for i in top]
+        cands = sorted({d for r in ranked.values() for d, _ in r})
+        details: dict[int, dict] = {d: {} for d in cands}
+        for name, r in ranked.items():
+            for d, sc in r:
+                details[d][name] = sc
+        if qsegs:
+            tb = self._tbsim(qsegs, cands, self.params)
+            ranked["tbsim"] = [(d, sc) for d, sc, _ in tb]
+            for d, sc, comp in tb:
+                details[d]["tbsim"] = sc
+                details[d]["tb_components"] = comp
+            if ablations:
+                for name, change in ABLATIONS.items():
+                    ranked[name] = [(d, sc) for d, sc, _ in self._tbsim(qsegs, cands,
+                                                                       replace(self.params, **change))]
+        ids = {name: [d for d, _ in r] for name, r in ranked.items()}
+        base = [ids[m] for m in ("bm25_raw", "bm25_tb", "dense") if m in ids]
+        ids["rrf"] = [d for d, _ in rrf(base + ([ids["tbsim"]] if "tbsim" in ids else []))]
+        if ablations:
+            ids["rrf_no_tbsim"] = [d for d, _ in rrf(base)]
+            ids["rrf_no_dense"] = [d for d, _ in rrf([ids[m] for m in ("bm25_raw", "bm25_tb", "tbsim")
+                                                      if m in ids])]
+        return ids, details
+
+    def search(self, text: str, k: int = 10) -> tuple[list[Hit], list[tbparse.Segment]]:
+        qsegs = self.parse_query(text)
+        ids, details = self.rankings(text, qsegs=qsegs)
+        fused = rrf([ids[m] for m in ("bm25_raw", "bm25_tb", "dense", "tbsim") if m in ids])[:k]
+        hits = []
+        for rank, (d, score) in enumerate(fused, start=1):
+            m = self.meta[d]
+            hits.append(Hit(rank, m["id"], m["title"], m["url"], m["state"], m.get("state_reason"),
+                            score, details.get(d, {}), self.fixes.get(m["id"])))
+        return hits, qsegs
+
+
+NO_FIX = "fix unknown (no linked pull request)"
+
+
+def fix_summary(fix: dict) -> str:
+    if fix.get("fixed_in"):
+        return f"fixed in {fix['fixed_in']}"
+    if fix.get("status") == "unreleased":
+        return "fix merged, not in a release yet"
+    return "fix PR found, release unknown"
+
+
+def format_hits(hits: list[Hit], qsegs: list[tbparse.Segment]) -> str:
+    lines = []
+    if qsegs:
+        last = qsegs[-1]
+        frames = [f.key for f in last.matched_frames()][-3:]
+        lines.append(f"Parsed: {last.exc_type or '(no exception line)'}: {last.message[:80]}")
+        if frames:
+            lines.append("  last library frames: " + " -> ".join(frames))
+    else:
+        lines.append("No Python traceback found in the input; searching the text only.")
+    for h in hits:
+        state = h.state if not h.state_reason else f"{h.state}, {h.state_reason}"
+        lines.append(f"{h.rank:>2}. {h.id}  [{state}]  {h.title[:90]}")
+        lines.append(f"    {h.url}")
+        tb = h.components.get("tb_components")
+        if tb:
+            lines.append(f"    traceback match {tb['score']:.2f} (frames {tb['frames']:.2f}, "
+                         f"type {tb['type']:.1f}, message {tb['message']:.2f})")
+        if h.fix:
+            lines.append(f"    {fix_summary(h.fix)}  ({h.fix['fix_pr']})")
+        else:
+            lines.append(f"    {NO_FIX}")
+    return "\n".join(lines)

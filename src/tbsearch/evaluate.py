@@ -1,0 +1,228 @@
+"""Duplicate-pair evaluation.
+
+Each query is an issue that a maintainer marked "Duplicate of #N". By default the query text is
+only the duplicate's traceback (what a user would paste); --mode issue uses its title + body.
+Relevant = the original #N plus every other issue marked as a duplicate of #N (the same bug),
+minus the query itself, which is also removed from the index for that query.
+
+Pairs are split by time: the oldest --dev-frac are the dev split (used to tune the traceback
+similarity weights and, with --ltr, to train LambdaMART); the rest are the test split.
+Writes runs/<name>/metrics.json, per_query.jsonl and report.md.
+"""
+# Written with help from Claude (AI assistant).
+from __future__ import annotations
+
+import itertools
+import json
+import time
+from collections import defaultdict
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import numpy as np
+from tqdm import tqdm
+
+from . import config, tbparse
+from .corpus import read_jsonl
+from .metrics import paired_wilcoxon, per_query, summarize
+from .rank import Searcher
+from .similarity import SimParams
+
+BASELINE = "bm25_raw"
+GRID = {"alpha": [0.5, 1.0, 2.0], "w_frames": [0.4, 0.6, 0.8]}
+
+
+def load_queries(processed: Path = config.PROCESSED) -> list[dict]:
+    pairs = list(read_jsonl(processed / "duplicates.jsonl"))
+    cluster = defaultdict(set)
+    for p in pairs:
+        cluster[p["original"]].update([p["original"], p["query"]])
+    queries = {}
+    for p in pairs:
+        q = queries.setdefault(p["query"], {"query": p["query"], "created_at": p["query_created_at"],
+                                            "relevant": set(), "originals": set()})
+        q["relevant"] |= cluster[p["original"]] - {p["query"]}
+        q["originals"].add(p["original"])
+    return sorted(queries.values(), key=lambda q: q["created_at"])
+
+
+def query_text(row: dict, mode: str) -> str:
+    if mode == "issue":
+        return f"{row['title']}\n{row['body']}"
+    return "\n\n".join(s["raw"] for s in row["segments"])
+
+
+def _run_queries(searcher: Searcher, queries: list[dict], docs: dict, mode: str, ablations: bool,
+                 desc: str) -> list[dict]:
+    out = []
+    for q in tqdm(queries, desc=desc, unit="query"):
+        row = docs[q["query"]]
+        qi = searcher.pos.get(q["query"])
+        exclude = {qi} if qi is not None else set()
+        text = query_text(row, mode)
+        qsegs = [tbparse.Segment.from_dict(s) for s in row["segments"]]
+        tbparse.normalize(qsegs, searcher.known)
+        ids, details = searcher.rankings(text, exclude=exclude, ablations=ablations, qsegs=qsegs)
+        relevant = {searcher.pos[r] for r in q["relevant"] if r in searcher.pos}
+        out.append({"query": q["query"], "relevant": relevant, "ids": ids, "details": details})
+    return out
+
+
+def _score(results: list[dict], method: str) -> list[dict]:
+    return [per_query(r["ids"].get(method, []), r["relevant"]) for r in results]
+
+
+def tune(searcher: Searcher, dev: list[dict], docs: dict, mode: str) -> tuple[SimParams, list]:
+    """Grid-search the traceback-similarity weights on the dev split (MRR of the tbsim ranking)."""
+    log = []
+    best, best_mrr = searcher.params, -1.0
+    for alpha, wf in itertools.product(GRID["alpha"], GRID["w_frames"]):
+        p = replace(searcher.params, alpha=alpha, w_frames=wf, w_type=(1 - wf) / 2,
+                    w_message=(1 - wf) / 2)
+        searcher.params = p
+        res = _run_queries(searcher, dev, docs, mode, False, f"tune a={alpha} wf={wf}")
+        mrr = summarize(_score(res, "tbsim")).get("MRR", 0.0)
+        log.append({"alpha": alpha, "w_frames": wf, "dev_MRR_tbsim": mrr})
+        if mrr > best_mrr:
+            best, best_mrr = p, mrr
+    searcher.params = best
+    return best, log
+
+
+def github_search_ranking(gh, row: dict, pos: dict, k: int, min_interval: float) -> list[int]:
+    """GitHub issue search inside the query's repo with the last exception line as a phrase."""
+    seg = row["segments"][-1]
+    line = f"{seg['exc_type']}: {seg['message']}" if seg["message"] else seg["exc_type"]
+    line = line.replace('"', " ")[:120]
+    q = f'repo:{row["repo"]} is:issue "{line}"'
+    time.sleep(min_interval)
+    resp = gh.get("/search/issues", {"q": q, "per_page": k})
+    if resp.status_code != 200:
+        return []
+    ids = [f"{row['repo']}#{it['number']}" for it in resp.json().get("items", [])]
+    return [pos[i] for i in ids if i in pos and i != row["id"]]
+
+
+def _ltr_features(r: dict, d: int) -> list[float]:
+    det = r["details"].get(d, {})
+    comp = det.get("tb_components", {})
+    return [det.get("bm25_raw", 0.0), det.get("bm25_tb", 0.0), det.get("dense", 0.0),
+            det.get("tbsim", 0.0), comp.get("frames", 0.0), comp.get("type", 0.0),
+            comp.get("message", 0.0)]
+
+
+def ltr(dev_res: list[dict], test_res: list[dict]) -> None:
+    """Train LambdaMART (LightGBM lambdarank) on dev candidates and add an 'ltr' ranking to test."""
+    import lightgbm as lgb
+
+    X, y, groups = [], [], []
+    for r in dev_res:
+        cands = list(r["details"])
+        if not any(c in r["relevant"] for c in cands):
+            continue
+        X += [_ltr_features(r, c) for c in cands]
+        y += [int(c in r["relevant"]) for c in cands]
+        groups.append(len(cands))
+    if not groups:
+        print("LTR skipped: no dev query has a relevant candidate")
+        return
+    model = lgb.LGBMRanker(objective="lambdarank", n_estimators=200, learning_rate=0.05,
+                           num_leaves=15, min_child_samples=5, verbose=-1)
+    model.fit(np.array(X), np.array(y), group=groups)
+    for r in test_res:
+        cands = list(r["details"])
+        if not cands:
+            r["ids"]["ltr"] = []
+            continue
+        s = model.predict(np.array([_ltr_features(r, c) for c in cands]))
+        r["ids"]["ltr"] = [cands[i] for i in np.argsort(-s, kind="stable")]
+
+
+def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
+        limit: int | None = None, no_tune: bool = False, use_ltr: bool = False,
+        github: bool = False, use_dense: bool = True, name: str | None = None) -> dict:
+    searcher = Searcher(index, use_dense=use_dense)
+    docs = {r["id"]: r for r in read_jsonl(config.PROCESSED / "issues.jsonl")}
+    queries = [q for q in load_queries() if q["query"] in docs]
+    if limit:
+        queries = queries[:limit]
+    n_dev = int(len(queries) * dev_frac)
+    dev, test = queries[:n_dev], queries[n_dev:]
+    print(f"{len(queries)} queries: {len(dev)} dev / {len(test)} test (time split)")
+    if not test:
+        raise SystemExit("no test queries; crawl more data first")
+
+    tuning = []
+    if dev and not no_tune:
+        _, tuning = tune(searcher, dev, docs, mode)
+    print(f"traceback similarity params: {asdict(searcher.params)}")
+
+    test_res = _run_queries(searcher, test, docs, mode, True, "test")
+    if use_ltr and dev:
+        dev_res = _run_queries(searcher, dev, docs, mode, False, "dev (ltr)")
+        ltr(dev_res, test_res)
+    if github:
+        from .github import GitHub
+
+        token = config.load_token()
+        gh = GitHub(token)
+        interval = 2.1 if token else 6.1  # search API: 30 / 10 requests per minute
+        for r in tqdm(test_res, desc="github search", unit="query"):
+            r["ids"]["github_search"] = github_search_ranking(gh, docs[r["query"]], searcher.pos, 10,
+                                                              interval)
+
+    methods = sorted({m for r in test_res for m in r["ids"]})
+    per_method = {m: _score(test_res, m) for m in methods}
+    base_rr = [x["rr"] for x in per_method.get(BASELINE, [])]
+    metrics = {}
+    for m in methods:
+        s = summarize(per_method[m])
+        if m != BASELINE and base_rr:
+            s["p_vs_bm25_raw"] = paired_wilcoxon([x["rr"] for x in per_method[m]], base_rr)
+        metrics[m] = s
+
+    out = config.RUNS / (name or time.strftime("eval_%Y%m%d_%H%M%S"))
+    out.mkdir(parents=True, exist_ok=True)
+    summary = {"index": index, "mode": mode, "n_dev": len(dev), "n_test": len(test),
+               "params": asdict(searcher.params), "tuning": tuning, "metrics": metrics,
+               "cross_repo_queries": sum(any(o.split("#")[0] != q["query"].split("#")[0]
+                                             for o in q["originals"]) for q in test)}
+    (out / "metrics.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    with open(out / "per_query.jsonl", "w", encoding="utf-8") as f:
+        for i, r in enumerate(test_res):
+            row = {"query": r["query"], "relevant": [searcher.meta[d]["id"] for d in r["relevant"]]}
+            row |= {m: per_method[m][i] for m in methods}
+            row["top5_rrf"] = [searcher.meta[d]["id"] for d in r["ids"].get("rrf", [])[:5]]
+            f.write(json.dumps(row) + "\n")
+    report = render_report(summary)
+    (out / "report.md").write_text(report, encoding="utf-8")
+    print(report)
+    print(f"written to {out}")
+    return summary
+
+
+def render_report(summary: dict) -> str:
+    lines = [f"Test queries: {summary['n_test']} (dev: {summary['n_dev']}), query mode: {summary['mode']}",
+             "", "| Method | MRR | R@1 | R@10 | nDCG@10 | p vs bm25_raw |", "|---|---|---|---|---|---|"]
+    for m, s in sorted(summary["metrics"].items(), key=lambda kv: -kv[1].get("MRR", 0)):
+        p = s.get("p_vs_bm25_raw")
+        p_str = "" if m == BASELINE else ("tied" if p is None else f"{p:.3g}")
+        lines.append(f"| {m} | {s['MRR']:.3f} | {s['R@1']:.3f} | {s['R@10']:.3f} | {s['nDCG@10']:.3f} | {p_str} |")
+    return "\n".join(lines)
+
+
+def main(args) -> None:
+    run(args.index, args.mode, args.dev_frac, args.limit, args.no_tune, args.ltr, args.github,
+        not args.no_dense, args.name)
+
+
+def add_arguments(p) -> None:
+    p.add_argument("--index", default="default")
+    p.add_argument("--mode", choices=["traceback", "issue"], default="traceback")
+    p.add_argument("--dev-frac", type=float, default=0.3)
+    p.add_argument("--limit", type=int, default=None, help="use only the first N queries (by time)")
+    p.add_argument("--no-tune", action="store_true")
+    p.add_argument("--ltr", action="store_true", help="train LambdaMART on dev, evaluate on test")
+    p.add_argument("--github", action="store_true", help="add the GitHub issue-search baseline (slow)")
+    p.add_argument("--no-dense", action="store_true")
+    p.add_argument("--name", default=None, help="run folder name under runs/")

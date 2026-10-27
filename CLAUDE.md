@@ -1,150 +1,172 @@
 # CLAUDE.md
 
-This is a CSCE 670 (Information Storage & Retrieval, Texas A&M, Fall 2026) **research project**.
-**Research question:** Personalized PageRank (PPR) over the citation graph, seeded by a text retriever's top-k results.
-Can it recover target papers that text retrieval misses on the LitSearch benchmark, and for which queries does it help or hurt?
+This is a CSCE 670 (Information Storage & Retrieval, Texas A&M, Fall 2026) **prototype project**:
+**Traceback-Aware Retrieval of Python Bug Reports**.
+- **What it does:** a search engine where a developer pastes a Python traceback and gets the GitHub issues, across
+  about 100 popular libraries, that report the same failure.
+- **What each hit shows:** the pull request that fixed the bug and the first release that contains the fix.
 
+## Repository layout
 - `proposal/`: the ACL-format proposal (LaTeX, `references.bib`, compiled PDF). Reuse this setup for the final report.
-- `notes/research.md`: why this topic was picked, the other ideas we considered, numbers checked against the paper, and related work.
-- `src/`: code (empty so far). `data/`, `indexes/` and `runs/` are git-ignored.
+- `notes/research.md`: course requirements, how we picked this topic (and the ideas we dropped), related work, open questions.
+- `notes/handoff.md`: where things stand and what to do next. **Read it first in a new chat.**
+- `configs/repos.txt`: the repositories to crawl.
+- `src/tbsearch/`: the package, with one module per pipeline step.
+  - `cli.py` wires up the commands `crawl`, `build`, `fixlink`, `index`, `evaluate`, `search`, `run` and `serve`.
+  - Run them with `.venv/Scripts/python -m tbsearch <cmd>`.
+- `tests/`: unit tests plus an end-to-end test on a synthetic crawl (`.venv/Scripts/python -m pytest`).
+- `data/`, `indexes/`, `runs/` and `.env` are git-ignored.
 
 ## Status and next step
-- **Oct 17:** proposal written. The author block has `[Member N Name]` / `[netidN]` placeholders until the team roster is final,
-  in both `proposal/proposal.tex` and `README.md`.
-- **Next:** M1, reproducing the baselines (see Milestones). Update this section as phases finish.
+- **Oct 17:** we switched from the earlier research topic (citation-graph PPR on LitSearch; see git commit `fb35fcb`)
+  to this prototype, and rewrote the proposal.
+  - Team (in `proposal/Traceback-Aware-Retrieval-of-Python-Bug-Reports.tex` and `README.md`): Varun Sadashive Gowda (varunsg11), Daivik Sujay Rao (Daivikrao),
+    Surya Venkata Naga Sai Vignesh Guturu (saiguturu), Shri Harish Saravanan (shriharish).
+  - The repo folder and GitHub repo are still named `LitSearch-CitationPPR`.
+- **Oct 17, later:** the whole pipeline is coded and tested.
+  - 19 tests pass.
+  - Live smoke test on a pandas sample (newest 2,000 issues and PRs, 3,000 comments, 445 merged PRs):
+    - 258 issues, of which 13 have a traceback (12 with library frames);
+    - 270 issues linked to fix PRs (56 released, 213 unreleased, 1 unknown);
+    - search, `run` and `serve` all work.
+  - That sample had **0 usable duplicate pairs**, because all 5 duplicate marks were on PRs. So no real evaluation
+    numbers exist yet.
+- **Next:** M1 is a full crawl with a GitHub token (the 60/hour unauthenticated limit is too low), then `build` →
+  `fixlink` → `index` → `evaluate`. Update this section as phases finish.
 
 ## Course context
-- **Instructor:** Yu Zhang (TAMU). He works on text mining and language models for scientific literature, and he is the last author of the
-  DCI agentic-search paper (arXiv 2605.05242, NeurIPS'26). He knows scientific-IR work well, so be precise about prior work.
+- **Instructor:** Yu Zhang (TAMU). He works on text mining and language models for scientific literature, and he is the
+  last author of the DCI agentic-search paper (arXiv 2605.05242, NeurIPS'26). Be precise about prior work.
 - **Course website:** https://yuzhang-teaching.github.io/CSCE670-F26.html
-- **Lecture slides:** `../ISR-670/Docs/Week*.pdf`. Read them with pypdf or the Read tool. Don't copy them into this repo, since they're the instructor's material.
+- **Lecture slides:** `../ISR-670/Docs/Week*.pdf`. Read them with `pdftotext` or the Read tool. Don't copy them into this
+  repo, since they're the instructor's material.
 - **Grading:** the project is 20% of the course: proposal 2%, presentation 9%, report 9%.
   Individual contribution is judged through peer feedback and **commits to this repo**, so teammates should commit their own work.
-- **Research-project rules** (Week 5, pp. 66–67):
-  - Build on a recent top-venue paper with code. Ours is LitSearch, EMNLP 2024.
-  - Contribute **one clean insight**.
-  - We **don't need to show an improvement**, but we must report key findings.
-  - Keep the code on GitHub with a detailed README. The repo is private and shared with the TA and the instructor.
+- **Prototype-project rules** (Week 5, pp. 64–65):
+  - The proposal answers seven questions: what the tool does, why we need it and who uses it, whether it already exists
+    and how ours differs, how we build it (data and core algorithm), what resources we reuse, how we show it's useful,
+    and a timeline.
+  - We must use **non-trivial data** (an API, a downloaded collection or a crawler). Ours is the GitHub REST API plus
+    the BigCode issues dump.
+  - The final presentation must include a **3–4 minute live demo**.
+  - "We evaluate what you add, rather than what you use" (p. 70).
 - **Presentation:** Nov 23, Nov 30, Dec 1 or Dec 2, on Zoom, 8–10 min, any slide template.
-- **Final report:** due **Dec 5**, 6–8 pages excluding references, ACL format.
-  Example of the expected form: https://aclanthology.org/2024.findings-acl.11.pdf
+- **Final report:** due **Dec 5**, **3–5 pages** (prototype length), ACL format.
 
 ## Milestones and course dates
 | Date | What |
 |---|---|
-| Oct 25 | **M1:** BM25 and E5 reproduce the paper's Recall@5 within about 2 points; citation graph and its statistics built |
+| Oct 25 | **M1:** corpus crawled and parsed; duplicate test set built; counts of issues with tracebacks per repo |
 | Oct 28 / Nov 2 | Quiz 3 / HW3 due |
-| Nov 4 | **M2:** PPR, fusion and all control methods run end to end on the dev split |
-| Nov 14 | **M3:** test-set results, breakdowns, significance tests, figures |
+| Nov 4 | **M2:** BM25, dense and traceback similarity run end to end on the test set; first web page |
+| Nov 14 | **M3:** fusion, fix linking, all result tables and ablations |
 | Nov 18 / Nov 23 | Quiz 4 / HW4 due |
-| Nov 23 – Dec 2 | Presentation |
+| Nov 23 – Dec 2 | Presentation with live demo |
 | Dec 5 | Final report |
 
 ## Framing: what we claim and what we must not claim
-- LitSearch **does** use citations once, in its "one-hop" method:
-  - Take the top m=50 retrieved papers and interleave each one with the papers it cites (cited direction only).
-  - Skip duplicates and cap the list at 200, then GPT-4o reranks it.
-  - **Never** write that LitSearch or prior work ignores citations.
-- The gap we fill:
-  - an **LLM-free, training-free structural score** (PPR) instead of one-hop expansion plus GPT-4o;
-  - an analysis of **when** the graph helps, broken down by first-stage strength, graph distance and popularity.
-  - The LitSearch authors only guess why one-hop hurts with GritLM.
-- Hypothesis:
-  - PPR helps when the first stage has already found papers adjacent to the target, e.g. the citing paper for inline-citation questions.
-  - It hurts when the walk drifts to generic, highly cited papers.
-- How we differ from related work:
-  - Kurland & Lee (SIGIR'05) and GAR (MacAvaney et al., CIKM'22) use *similarity* graphs; we use author-made citations.
-  - SPECTER and SciNCL use citations at *training* time; we use them at *query* time.
-  - SemRank (Findings of EMNLP'25) uses LLM concept indexes and no graph.
-- As of Oct 17 we found no published work that runs PPR or other citation-graph propagation on LitSearch. Re-check before the report.
+- **Stack-trace similarity already exists.** Never write that nobody compares stack traces.
+  - ReBucket (ICSE 2012) does it inside one product's crash reports, and so do TraceSim (arXiv 2009.12590),
+    S3M (arXiv 2103.10526) and GPTrace (arXiv 2512.01609, ICSE'26).
+  - Duplicate bug-report retrieval (Runeson et al. ICSE 2007; Sun et al. ASE 2011) works inside one tracker.
+- **StacerBot** (arXiv 2209.14422) already searches Stack Overflow with a full stack trace. It reports up to
+  50 seconds per query on a 300 GB RAM server.
+- **What we add:**
+  - searching **across projects**;
+  - scoring the **structure** of Python tracebacks;
+  - following each issue to its **fix and release**;
+  - an evaluation on duplicate-marked GitHub issues.
+- Don't claim the duplicate labels are complete. Unmarked duplicates exist, so measured recall is a lower bound.
+- Re-check prior work before the report. Search for cross-project traceback search tools and for Python-specific work.
 
-## Data (Hugging Face `princeton-nlp/LitSearch`)
-- `query`: 597 rows.
-  - Fields: `query_set`, `query`, `specificity`, `quality`, `corpusids` (gold papers).
-  - `query_set` values: `inline_acl`, `inline_nonacl`, `manual_acl`, `manual_iclr`.
-  - Breakdown: 351 inline-citation and 246 author-written; 155 broad and 442 specific.
-  - Check the label direction in the data: specificity 1 is believed to mean specific (at most 5 fitting papers), 0 broad (at most 20).
-- `corpus_clean`: 64,183 rows (59,383 ACL Anthology + 4,807 ICLR, from S2ORC 2024-03-26).
-  - Fields: `corpusid`, `title`, `abstract`, `citations` (**outgoing** corpus IDs, i.e. paper → cited paper), `full_paper`.
-- Retrieval uses **title + abstract** only, which is the paper's default setting.
-- Keep only citation edges whose target is inside the corpus. Report how many edges get dropped.
-- Open files with `encoding='utf-8'`. Large downloads, indexes and run files go under `data/`, `indexes/` or `runs/` and are never committed.
-
-## Reference numbers from LitSearch (Table 3)
-Average Recall@5 on specific questions:
-
-| Method | Recall@5 |
-|---|---|
-| BM25 | 50.0 |
-| E5-large-v2 | 56.2 |
-| Instructor-XL | 52.3 |
-| GritLM-7B | 74.8 |
-| GPT-4o rerank, over BM25 | 68.0 |
-| GPT-4o one-hop, over BM25 | 68.6 |
-| GPT-4o rerank, over GritLM | 79.2 |
-| GPT-4o one-hop, over GritLM | 77.0 |
-
-Average Recall@20 on broad questions: BM25 39.9, E5 55.4, GritLM 70.8.
-The full table and the search-engine comparison are in `notes/research.md`. Quote these numbers exactly in the writing.
+## Data
+- **GitHub REST API** with a personal access token kept in `.env` as `GITHUB_TOKEN`. Never commit it, print it or paste it into notes.
+  - Authenticated requests are limited to 5,000 per hour.
+  - The issues endpoint also returns pull requests (items with a `pull_request` key).
+- **Duplicate labels:**
+  - When someone with write access comments "Duplicate of #N", GitHub records a marked-as-duplicate timeline event.
+  - Also check the `duplicate` label and issues closed with a duplicate state reason.
+  - Confirm the exact API event names in week 1.
+- **BigCode `the-stack-github-issues`** (Hugging Face) is a bulk fallback.
+  - About 31M threads; gated, so you must accept its terms.
+  - Comment authors are masked.
+  - It is older than a fresh crawl.
+- Raw crawl output goes under `data/raw/<owner>__<repo>/` as JSON lines.
+  - `issues.jsonl` holds every issue and PR.
+  - `comments.jsonl` keeps only comments containing "duplicate"; pass `--keep-all-comments` to keep everything.
+  - `pulls.jsonl` holds merged PRs with `merge_commit_sha`.
+  - `state.json` stores the next cursor URL for resuming.
+- **Cursor pagination is mandatory.** Page numbers past 1,000 results return HTTP 422 ("use cursor based
+  pagination"), so `github.py` always follows the `Link: rel="next"` URL.
+- Report how many issues per repo contain a parseable traceback, and how many are screenshots only (not parseable).
+- Open files with `encoding='utf-8'`.
 
 ## Method conventions
-- **First stage:**
-  - BM25 via Pyserini, or `bm25s` as a pure-Python fallback.
-  - E5-large-v2, with the `query: ` / `passage: ` prefixes.
-  - GritLM-7B on an HPRC GPU.
-  - Match the LitSearch repo's settings when reproducing (its BM25 parameters and its instruction prompts).
-- **PPR, Week 3 topic-sensitive form:** `r = β·M·r + (1−β)·s`.
-  - `s` is the normalized top-k text scores.
-  - Dead ends teleport back to `s`.
-  - β is the **link-follow** probability.
-  - Grid: k ∈ {10, 50, 100}, β ∈ {0.5, 0.7, 0.85}.
-  - Run on two graph variants: cited-only and undirected.
-- **Fusion:** `α·norm(text) + (1−α)·norm(r)`, plus RRF as a parameter-free alternative.
-- **Controls:**
-  - text only;
-  - text + global PageRank prior, which tests popularity;
-  - one-hop expansion without an LLM;
-  - bge-reranker cross-encoder on the top 100, alone and combined with PPR.
-- **Splits:** a 20% dev split, stratified by `query_set`, with a fixed random seed saved in the repo. Tune only on dev and report the other 80% (about 478 questions).
-  Also report on all 597 queries for comparison with the paper.
-- **Metrics:** Recall@5 (specific), Recall@20 (broad), nDCG@10 and MRR, plus a paired Wilcoxon signed-rank test against text-only on per-query scores.
-- **Breakdowns** (the core of the insight):
-  - `query_set`;
-  - specificity;
-  - first-stage retriever;
-  - hop distance from the top-k set to the gold paper (0, 1, 2+, unreachable);
-  - the gold paper's in-corpus citation count.
+- **Parsing:**
+  - Handle Markdown code fences, quoted replies, truncated tracebacks and chained exceptions
+    ("During handling of the above exception…", "The above exception was the direct cause…").
+  - Handle Python 3.11+ caret lines and `ExceptionGroup`.
+  - Normalize Windows and POSIX paths.
+  - Strip line numbers, absolute paths, hex addresses and the `site-packages/` prefix.
+  - Mark user-code frames as noise (frames outside installed packages).
+- **BM25:** our own sparse-matrix BM25 in `bm25.py`, using bm25s-style eager scoring, k1=1.2, b=0.75 and the Lucene IDF.
+  - It replaces the `bm25s` package named in the proposal, with the same method.
+  - There are two indexes: `bm25_raw` on title + body words, and `bm25_tb` on traceback tokens
+    (`t:<exception>`, message words, `f:<module>:<func>`, `m:<module>`).
+- **Dense:** E5 with the `query: ` / `passage: ` prefixes, over title + body (first 2,000 characters).
+  - Exact NumPy dot-product search; no FAISS at this scale.
+  - Default model is `intfloat/e5-large-v2` (use HPRC); `e5-small-v2` works on a laptop.
+- **Known packages:** top-level names seen at least 3 times in site-packages frames, plus the crawled repos' import
+  names (`corpus.IMPORT_NAMES`). They map source-checkout and relative Cython paths to modules.
+- **Traceback similarity:** TraceSim-style.
+  - Frame weight = position weight (bottom frames, nearest the exception, count most) × IDF of the frame over the corpus.
+  - Compare two frame sequences with a weighted global alignment (Needleman–Wunsch).
+- **Fusion:** RRF first; LambdaMART (LightGBM, `lambdarank`) only if there's time, trained on the older part of the test set.
+- **Fix linking:**
+  - Path: closed / cross-referenced timeline events → closing PR → merge commit → earliest tag containing the commit.
+  - Report "unknown" when there is no linked PR. Don't guess.
+- **Evaluation:**
+  - Metrics: MRR, Recall@1/10, nDCG@10, with a paired Wilcoxon test against BM25 on the raw text.
+  - Split duplicate pairs by time: tune on older pairs and report on newer ones.
+  - Ablate normalization, frame weighting and alignment one at a time.
 - **No paid APIs.** Only open models, run on TAMU HPRC or a laptop.
 - Every number in the report has to come from a script in `src/` that the README documents.
 
 ## Known pitfalls
-- **Seed mass dominates PPR.** In ISR-670 HW2 the seed node got 0.150 and the next artist 0.00076. With top-k seeding, the seeds get
-  their own teleport mass back, so raw PPR mostly re-encodes the text ranking. Normalize before fusing, and check whether
-  non-seed papers actually move up. Also look at the propagated part `r − (1−β)·s` on its own.
-- **networkx naming.** `nx.pagerank(G, alpha=…)`: `alpha` is the link-follow probability, which is β in the slides.
-  `personalization=` takes the seed distribution.
-- **Edge direction.** One-hop follows *cited* edges. Inline-citation targets are reached *from* the citing paper,
-  so in the cited-only graph the walk must go paper → cited paper.
-- **Multiple gold papers.** `corpusids` is a list, so some questions have more than one gold paper. Recall@k counts each gold paper (follow the LitSearch eval script).
+- **Leakage:**
+  - Remove the query issue from the index.
+  - Comments on the original posted after the duplicate was filed often quote the duplicate's traceback; strip them.
+  - Maintainers' "Duplicate of #N" comments must not be indexed as text.
+- **Rate limits:** watch the `X-RateLimit-*` headers and back off on secondary limits. Cache every response under `data/raw/`.
+- **Versions inside paths:** `site-packages/numpy-1.26.4…` paths carry versions. Normalize them for matching, but keep
+  them as a separate field for fixed-in reasoning.
+- **Screenshots:** issues that only have an image of the traceback can't be parsed. Count them, don't OCR them (out of scope).
+- **Python prints the most recent call last.** Don't port position weights from Java/C# stack-trace papers without flipping the order.
+- **Redacted paths:** reporters write paths like `<...>/venv/lib/python3.13/site-packages/pandas/...`. The
+  site-packages rule must run before the `<stdin>`-style pseudo-file check. This bug was found on real data and fixed.
+- **Duplicate marks on PRs:** in recent pandas history every maintainer "Duplicate of #N" comment was on a PR, not an
+  issue. `stats.json` counts these as `dropped_query_not_issue`.
+- **Fixed-in on new fixes:** recent main-branch fixes are often in no tag yet (status `unreleased`) or only in a
+  pre-release such as `3.1.0rc0`. Backported fixes may ship earlier than the first main-line tag says.
+- **Windows:** `subprocess` can't resolve relative executables like `.venv/Scripts/python.exe`, so `app.cmd_run` uses
+  `shutil.which`. Set `PYTHONIOENCODING=utf-8` in Git Bash so tqdm and Unicode output don't fail.
 
 ## Code we can reuse from ISR-670 (our own HW solutions)
-- `../ISR-670/HW2/<UIN>_hw2.ipynb`:
-  - `bm25_scores()` / `bm25_idf()`: hand-written BM25 with k1=1.2, b=0.75. Useful for small checks; use Pyserini or bm25s at corpus scale.
-  - Global and personalized PageRank with networkx.
-  - The HITS cells.
-- `../ISR-670/HW1/<UIN>_hw1.ipynb` `tokenize()`: specific to lyrics (drops `[...]` headers and digit-only tokens). **Don't** use it for scientific text.
+- `../ISR-670/HW2/<UIN>_hw2.ipynb`: hand-written `bm25_scores()` / `bm25_idf()` (k1=1.2, b=0.75) for small sanity
+  checks. Use `bm25s` at corpus scale.
+- `../ISR-670/HW1/<UIN>_hw1.ipynb` `tokenize()`: specific to lyrics. **Don't** use it for tracebacks or code.
 
 ## Environment
 - Windows 11. Two shells are available: Git Bash (POSIX) and PowerShell 5.1.
   `gh` is **not** installed, so publish and push through GitHub Desktop.
 - Make a project-local `.venv` and install packages **only** into it: `.venv/Scripts/python.exe -m pip install <pkg>`.
   Never use the global Python.
-- The default Python is 3.14, but Pyserini (which needs Java 21) and faiss-cpu may not have 3.14 wheels.
+- The default Python is 3.14, but faiss-cpu and lightgbm may not have 3.14 wheels.
   If an install fails, create the venv from Python 3.12 instead (`C:\Users\Varun\AppData\Local\Programs\Python\Python312\python.exe`).
-  Use `bm25s` if Java is a hassle.
 - **HPRC:** Grace (A100) or ACES (H100) through Slurm. Put the venv or conda env and the HF cache in `$SCRATCH`, not `$HOME`.
+  Only E5 encoding needs a GPU, and even that runs on a laptop for a subset.
 - **LaTeX:** MiKTeX is installed (`C:\Users\Varun\AppData\Local\Programs\MiKTeX\miktex\bin\x64`).
-  Build with `cd proposal && latexmk -pdf proposal.tex`.
+  Build with `cd proposal && latexmk -pdf Traceback-Aware-Retrieval-of-Python-Bug-Reports.tex`.
   - ACL page limits exclude references.
   - After every build, check the page count and grep the log for `undefined`.
 
@@ -158,7 +180,7 @@ The full table and the search-engine comparison are in `notes/research.md`. Quot
 ## Writing (report, slides, README)
 - Write plainly in first person plural ("we"). Use concrete numbers from our own runs.
   No marketing language and no filler.
-- Report failures and negative results next to the wins. A flat average with a clear map of where the method helps and hurts counts as a finding.
+- Report failures and negative results next to the wins.
 - When a deliverable states a format (ACL template, page limits, required questions), follow it exactly. Don't present it as optional.
 
 ## Explaining concepts

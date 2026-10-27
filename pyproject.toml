@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tbsearch"
+version = "0.1.0"
+description = "Traceback-aware retrieval of Python bug reports (CSCE 670 prototype)"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy",
+  "scipy",
+  "requests",
+  "python-dotenv",
+  "tqdm",
+  "packaging",
+]
+
+[project.optional-dependencies]
+dense = ["sentence-transformers"]
+app = ["gradio"]
+ltr = ["lightgbm"]
+dev = ["pytest"]
+all = ["sentence-transformers", "gradio", "lightgbm", "pytest"]
+
+[project.scripts]
+tbsearch = "tbsearch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

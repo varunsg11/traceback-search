@@ -1,10 +1,11 @@
-# Planned dependencies (unpinned until the environment is set up on HPRC)
+# Tested with Python 3.12 on Windows (Oct 17, 2026). Install, then `pip install -e . --no-deps`.
 numpy
 scipy
-datasets
-bm25s
-pyserini
-sentence-transformers
-faiss-cpu
 requests
+python-dotenv
 tqdm
+packaging
+sentence-transformers   # dense retrieval (E5); pulls in torch
+lightgbm                # LambdaMART (evaluate --ltr)
+gradio                  # web page (tbsearch serve)
+pytest
