@@ -3,6 +3,8 @@
 Writes to data/processed/:
   issues.jsonl      one row per issue (pull requests excluded): text, metadata, parsed tracebacks
   duplicates.jsonl  duplicate -> original pairs from maintainers' "Duplicate of #N" comments
+                    (source="strict") and closing comments like "closing as duplicate of #N"
+                    (source="closing")
   stats.json        per-repo counts (issues, issues with a traceback, duplicate pairs kept / dropped)
 
 Only the title and body of an issue are indexed later. Comments are used for labels only, so
@@ -28,6 +30,19 @@ DUPLICATE = re.compile(
     r"|https://github\.com/(?P<urepo>[\w.-]+/[\w.-]+)/issues/(?P<unum>\d+))",
     re.I,
 )
+# Maintainers also close duplicates in prose ("Closing as a duplicate of #N", "This is a duplicate
+# of https://github.com/o/r/issues/N, so closing"). On our Nov 12 crawl these outnumber the exact
+# "Duplicate of #N" form. We accept them only from write-access users, only on issues that ended up
+# closed, and only when the sentence is not hedged ("might be", "possible duplicate?", ...).
+# Pairs carry source="strict" or source="closing" so the evaluation can report both.
+CLOSING_DUPLICATE = re.compile(
+    r"\bduplicate[sd]?\s+(?:of|to)\s+(?:issue\s+)?"
+    r"(?:(?P<repo>[\w.-]+/[\w.-]+)?#(?P<num>\d+)"
+    r"|https://github\.com/(?P<urepo>[\w.-]+/[\w.-]+)/issues/(?P<unum>\d+))",
+    re.I,
+)
+HEDGE = re.compile(r"\?|\b(?:might|may|maybe|possibl[ey]|perhaps|probably|not an? dup\w*|isn't|is not"
+                   r"|i think|could be|seems)\b", re.I)
 WRITE_ACCESS = {"OWNER", "MEMBER", "COLLABORATOR"}
 MIN_PACKAGE_COUNT = 3
 # Repos whose import name differs from the repo name (used to seed known packages).
@@ -69,6 +84,16 @@ def write_jsonl(path: Path, rows) -> int:
 def parse_duplicate(body: str, repo: str) -> str | None:
     m = DUPLICATE.match(body or "")
     if not m:
+        return None
+    if m["num"]:
+        return f"{m['repo'] or repo}#{m['num']}"
+    return f"{m['urepo']}#{m['unum']}"
+
+
+def parse_closing_duplicate(body: str, repo: str) -> str | None:
+    """A non-hedged "... duplicate of #N" anywhere in the comment (see CLOSING_DUPLICATE)."""
+    m = CLOSING_DUPLICATE.search(body or "")
+    if not m or HEDGE.search(body[max(0, m.start() - 80):m.end() + 5]):
         return None
     if m["num"]:
         return f"{m['repo'] or repo}#{m['num']}"
@@ -128,14 +153,18 @@ def build(repos: list[str] | None = None, out: Path = config.PROCESSED) -> dict:
         for c in comments:
             if c.get("author_association") not in WRITE_ACCESS:
                 continue
-            target = parse_duplicate(c["body"], repo)
+            target, source = parse_duplicate(c["body"], repo), "strict"
+            if not target:
+                target, source = parse_closing_duplicate(c["body"], repo), "closing"
             if not target:
                 continue
             query = f"{repo}#{c['issue_number']}"
             st = stats[repo]
-            st["duplicate_marks"] += 1
+            st["duplicate_marks" if source == "strict" else "closing_marks"] += 1
             if query not in issues:
                 st["dropped_query_not_issue"] += 1  # e.g. the comment was on a pull request
+            elif source == "closing" and issues[query]["state"] != "closed":
+                st["dropped_closing_still_open"] += 1
             elif target not in issues:
                 st["dropped_original_not_crawled"] += 1
             elif target == query:
@@ -148,7 +177,9 @@ def build(repos: list[str] | None = None, out: Path = config.PROCESSED) -> dict:
                 st["pairs_kept"] += 1
                 pairs.append({"query": query, "original": target, "marked_at": c["created_at"],
                               "query_created_at": issues[query]["created_at"],
-                              "cross_repo": target.split("#")[0] != repo})
+                              "cross_repo": target.split("#")[0] != repo, "source": source})
+    # One row per (query, original); a strict mark wins over a closing comment for the same pair.
+    pairs.sort(key=lambda p: p["source"] == "strict")  # strict rows last, so the dict keeps them
     pairs = list({(p["query"], p["original"]): p for p in pairs}.values())
     pairs.sort(key=lambda p: p["query_created_at"])
     write_jsonl(out / "duplicates.jsonl", pairs)
@@ -156,6 +187,7 @@ def build(repos: list[str] | None = None, out: Path = config.PROCESSED) -> dict:
         "issues": n_issues,
         "issues_with_traceback": len(segments),
         "duplicate_pairs": len(pairs),
+        "duplicate_pairs_by_source": dict(Counter(p["source"] for p in pairs)),
         "known_packages": len(known),
         "per_repo": {r: dict(c) for r, c in sorted(stats.items())},
     }

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import app, corpus, crawl, evaluate, fixlink, index
+from . import app, corpus, crawl, evaluate, fixlink, index, web
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -44,11 +44,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- python script.py [args]")
     p.set_defaults(func=app.cmd_run)
 
-    p = sub.add_parser("serve", help="Gradio web page")
+    p = sub.add_parser("serve", help="web page for the demo (FastAPI)")
     app.add_common(p)
+    p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7860)
-    p.add_argument("--share", action="store_true", help="create a temporary public Gradio link")
-    p.set_defaults(func=app.cmd_serve)
+    p.set_defaults(func=web.cmd_serve)
 
     args = parser.parse_args(argv)
     args.func(args)

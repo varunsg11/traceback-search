@@ -1,0 +1,692 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tbsearch: traceback-aware bug report search</title>
+<!-- Written with help from Claude (AI assistant). -->
+<style>
+:root {
+  --ground: #f6f8fa;
+  --panel: #ffffff;
+  --ink: #0f1728;
+  --ink-2: #48546a;
+  --rule: #d5dce6;
+  --rule-soft: #e7ebf1;
+  --trunk: #9aa6b8;
+  --query: #5136c9;        /* the query, and whatever a result shares with it */
+  --query-soft: #ece8fb;
+  --shipped: #116b32;      /* fix is in a release */
+  --shipped-soft: #dff3e5;
+  --merged: #8a5a00;       /* fix merged, no release yet */
+  --merged-soft: #fbeecf;
+  --unknown: #5b6676;      /* no linked pull request, or release unknown */
+  --unknown-soft: #e9edf2;
+  --danger: #a4262c;
+  --sans: "Segoe UI Variable Text", "Segoe UI", ui-sans-serif, system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --mono: "Cascadia Code", "Cascadia Mono", ui-monospace, "SF Mono", Consolas, "Liberation Mono", monospace;
+  --ease: cubic-bezier(.16, 1, .3, 1);
+}
+* { box-sizing: border-box; }
+html { scrollbar-color: var(--trunk) var(--ground); scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.5 var(--sans); font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--query); color: #fff; }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:hover { color: var(--query); }
+:focus-visible { outline: 2px solid var(--query); outline-offset: 2px; border-radius: 3px; }
+code, .mono { font-family: var(--mono); font-size: .875em; }
+h1, h2, h3, p { margin: 0; }
+button { font: inherit; color: inherit; cursor: pointer; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* ---------- top bar ---------- */
+.bar {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 28px;
+  padding: 18px 32px 16px; background: var(--panel); border-bottom: 1px solid var(--rule);
+}
+.bar h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: -.01em; }
+.bar .what { color: var(--ink-2); flex: 1 1 420px; max-width: 72ch; }
+.bar .corpus { color: var(--ink-2); font-size: .9375rem; white-space: nowrap; }
+.bar .corpus b { color: var(--ink); font-weight: 650; }
+
+/* ---------- layout ---------- */
+main {
+  display: grid; grid-template-columns: minmax(360px, 480px) minmax(0, 1fr);
+  gap: 0; align-items: start;
+}
+.query { padding: 24px 28px 40px 32px; position: sticky; top: 0; max-height: 100vh; overflow-y: auto;
+         scrollbar-width: thin; }
+.results { padding: 24px 32px 48px 28px; border-left: 1px solid var(--rule); min-height: 100vh;
+           background: var(--panel); }
+.results > * { max-width: 1080px; }
+h2 { font-size: 1rem; font-weight: 650; margin-bottom: 10px; }
+
+/* ---------- query form ---------- */
+textarea {
+  display: block; width: 100%; height: 232px; resize: vertical; padding: 12px 14px;
+  font: 13px/1.5 var(--mono); color: var(--ink); background: var(--panel);
+  border: 1px solid var(--rule); border-radius: 6px; caret-color: var(--query);
+  white-space: pre; overflow: auto; tab-size: 4;
+}
+.query.has-result textarea { height: 150px; }
+textarea::placeholder { color: #66728a; }
+textarea:focus-visible { outline-offset: 0; border-color: var(--query); }
+.actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.btn {
+  border: 1px solid var(--rule); background: var(--panel); border-radius: 6px;
+  padding: 8px 16px; font-weight: 600; transition: background .15s, border-color .15s;
+}
+.btn:hover { border-color: var(--trunk); background: var(--ground); }
+.btn.primary { background: var(--query); border-color: var(--query); color: #fff; padding-inline: 22px; }
+.btn.primary:hover { background: #4129b0; }
+.btn:disabled { opacity: .55; cursor: default; }
+.hint { color: var(--ink-2); font-size: .875rem; }
+.examples { margin-top: 18px; }
+.examples p { color: var(--ink-2); font-size: .9375rem; margin-bottom: 8px; }
+.examples ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.ex {
+  border: 1px solid var(--rule); background: var(--panel); border-radius: 6px; padding: 5px 10px;
+  text-align: left; line-height: 1.3;
+}
+.ex:hover { border-color: var(--query); }
+.ex[aria-pressed="true"] { border-color: var(--query); background: var(--query-soft); }
+.ex b { display: block; font: 600 .8125rem var(--mono); }
+.ex span { font-size: .8125rem; color: var(--ink-2); }
+
+/* ---------- parsed query: a vertical stack on a rail ---------- */
+.parsed { margin-top: 28px; }
+.parsed .note { color: var(--ink-2); font-size: .9375rem; margin-bottom: 14px; max-width: 46ch; }
+.stack { list-style: none; margin: 0; padding: 0; position: relative; }
+.stack li { position: relative; padding: 3px 0 3px 30px; min-height: 28px; line-height: 1.35; }
+.stack li::before {            /* rail */
+  content: ""; position: absolute; left: 8px; top: 0; bottom: 0; width: 2px; background: var(--query);
+}
+.stack li:first-child::before { top: 14px; }
+.stack li:last-child::before { bottom: calc(100% - 14px); }
+.stack li::after {             /* node */
+  content: ""; position: absolute; left: 3px; top: 8px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--query); border: 2px solid var(--query);
+}
+.stack li.user::after { background: var(--ground); border-color: var(--trunk); }
+.stack li.user { color: var(--ink-2); }
+.stack li.exc::after { border-radius: 2px; transform: rotate(45deg); background: var(--danger); border-color: var(--danger); }
+.stack li.gap { color: var(--ink-2); font-size: .875rem; font-style: italic; }
+.stack li.gap::after { display: none; }
+.stack li.gap::before { background: repeating-linear-gradient(var(--query) 0 4px, transparent 4px 8px); }
+.frame { font: 13px/1.4 var(--mono); overflow-wrap: anywhere; }
+.frame .mod { color: var(--ink-2); }
+.frame .fn { font-weight: 650; }
+.tagline { font-size: .8125rem; color: var(--ink-2); }
+.exc-type { font: 650 14px var(--mono); color: var(--danger); }
+.exc-msg { font-size: .9375rem; overflow-wrap: anywhere; }
+[data-key].lit .fn, [data-key].lit .mod { color: var(--query); }
+[data-key].lit { background: var(--query-soft); border-radius: 3px; }
+
+/* ---------- ranker switch ---------- */
+.rankers { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: 1px solid var(--rule);
+           border-radius: 8px; overflow: hidden; background: var(--ground); }
+.rk { border: 0; border-left: 1px solid var(--rule); background: transparent; padding: 9px 12px 10px;
+      text-align: left; line-height: 1.3; transition: background .15s; }
+.rk:first-child { border-left: 0; }
+.rk b { display: block; font-weight: 650; font-size: .9375rem; }
+.rk span { font-size: .8125rem; color: var(--ink-2); }
+.rk:hover:not(:disabled) { background: var(--panel); }
+.rk[aria-pressed="true"], .rk[aria-pressed="true"]:hover:not(:disabled) { background: var(--ink); color: #fff; }
+.rk[aria-pressed="true"] span { color: #c9d1de; }
+.rk:disabled { cursor: default; }
+.rk:disabled b, .rk:disabled span { color: #7d889a; }
+.status { margin: 14px 0 0; color: var(--ink-2); font-size: .9375rem; min-height: 1.5em; }
+.status b { color: var(--ink); font-weight: 650; }
+.known { margin-top: 10px; padding: 10px 14px; background: var(--query-soft); border-radius: 6px;
+         font-size: .9375rem; }
+.known b { font-weight: 650; }
+.error { margin-top: 14px; padding: 10px 14px; border: 1px solid var(--danger); color: var(--danger);
+         border-radius: 6px; }
+
+/* ---------- result rows: a trunk with one lane per issue ---------- */
+.rows { list-style: none; margin: 18px 0 0; padding: 0; }
+.row {
+  --lane: var(--unknown); --lane-soft: var(--unknown-soft);
+  position: relative; display: grid; grid-template-columns: 56px minmax(0, 1fr);
+  padding: 14px 0 16px; border-top: 1px solid var(--rule-soft); overflow-y: clip;
+  background: var(--panel);
+}
+.row.released { --lane: var(--shipped); --lane-soft: var(--shipped-soft); }
+.row.unreleased { --lane: var(--merged); --lane-soft: var(--merged-soft); }
+.row::before {                 /* trunk */
+  content: ""; position: absolute; left: 17px; top: 0; bottom: 0; width: 2px; background: var(--trunk);
+}
+.row:first-child::before { top: 30px; }
+.row:last-child::before { bottom: auto; height: 30px; }
+.rank {
+  position: relative; z-index: 2; width: 36px; height: 32px; display: grid; place-items: center;
+  border: 2px solid var(--lane); border-radius: 16px; background: var(--panel);
+  font-weight: 700; font-size: .9375rem;
+}
+.title { font-size: 1.0625rem; font-weight: 650; line-height: 1.35; text-wrap: balance; }
+.title a { text-decoration: none; }
+.title a:hover { text-decoration: underline; }
+.where { margin-top: 2px; color: var(--ink-2); font-size: .875rem; }
+.dup { display: inline-block; margin-left: 8px; padding: 0 8px; border-radius: 10px;
+       background: var(--query); color: #fff; font: 600 .75rem/1.7 var(--sans); }
+
+.lane { position: relative; display: flex; flex-wrap: wrap; align-items: center; row-gap: 6px;
+        margin-top: 12px; font-size: .9375rem; }
+.lane::before {                /* branch leaving the trunk for this issue's lane */
+  content: ""; position: absolute; z-index: 1; left: -39px; bottom: calc(100% - 12px); width: 39px;
+  height: 600px; border-left: 2px solid var(--lane); border-bottom: 2px solid var(--lane);
+  border-bottom-left-radius: 14px;
+}
+.stop { display: flex; align-items: center; gap: 7px; white-space: nowrap; position: relative; z-index: 2; }
+.stop svg { width: 22px; height: 22px; flex: none; color: var(--lane); background: var(--panel); border-radius: 50%; }
+.stop a { font-weight: 600; }
+.stop .dim { color: var(--ink-2); }
+.link { flex: 0 1 44px; min-width: 18px; height: 2px; margin: 0 10px; background: var(--lane); }
+.link.dashed { background: repeating-linear-gradient(90deg, var(--lane) 0 5px, transparent 5px 10px); }
+.tag {
+  font: 650 .875rem var(--mono); color: var(--lane); background: var(--lane-soft);
+  padding: 2px 10px 2px 16px; clip-path: polygon(9px 0, 100% 0, 100% 100%, 9px 100%, 0 50%);
+}
+.tag.none { color: var(--ink-2); font-family: var(--sans); font-weight: 600; }
+
+.evidence { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; margin-top: 12px;
+            font-size: .875rem; color: var(--ink-2); }
+.pos { display: flex; gap: 12px; }
+.pos span.cur { color: var(--ink); font-weight: 650; }
+.meter { display: inline-flex; align-items: center; gap: 6px; }
+.meter i { display: block; width: 54px; height: 6px; background: var(--rule-soft); border-radius: 3px; overflow: hidden; }
+.meter i u { display: block; height: 100%; background: var(--query); }
+.meter b { color: var(--ink); font-weight: 650; }
+.more {
+  margin-top: 10px; border: 0; background: none; padding: 2px 0; color: var(--query); font-weight: 600;
+  font-size: .9375rem; display: inline-flex; align-items: center; gap: 6px;
+}
+.more:hover { text-decoration: underline; text-underline-offset: 3px; }
+.more svg { width: 12px; height: 12px; transition: transform .2s var(--ease); }
+.more[aria-expanded="true"] svg { transform: rotate(90deg); }
+.frames { margin-top: 10px; padding: 12px 14px; background: var(--ground); border-radius: 6px; }
+.frames[hidden] { display: none; }
+.frames .stack li::before { background: var(--trunk); }
+.frames .stack li::after { background: var(--ground); border-color: var(--trunk); }
+.frames .stack li.shared::after { background: var(--query); border-color: var(--query); }
+.frames .stack li.shared .fn, .frames .stack li.shared .mod { color: var(--query); }
+.frames .stack li.exc::after { background: var(--danger); border-color: var(--danger); }
+.frames .stack li.exc.same::after { background: var(--query); border-color: var(--query); }
+
+/* ---------- empty state doubles as the legend ---------- */
+.empty { margin-top: 26px; }
+.empty p { color: var(--ink-2); margin-bottom: 18px; max-width: 68ch; }
+.empty .row { border-top: 0; }
+.legend { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 8px; font-size: .9375rem; }
+.legend li { display: flex; align-items: center; gap: 10px; }
+.swatch { width: 26px; height: 4px; border-radius: 2px; flex: none; }
+
+/* ---------- numbers ---------- */
+.numbers { background: var(--ground); border-top: 1px solid var(--rule); padding: 36px 32px 64px; }
+.numbers .inner { max-width: 1560px; display: grid; gap: 40px 56px;
+                  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
+.numbers h2 { font-size: 1.125rem; margin-bottom: 4px; }
+.numbers .sub { color: var(--ink-2); font-size: .9375rem; margin-bottom: 14px; max-width: 70ch; }
+table { border-collapse: collapse; width: 100%; font-size: .9375rem; background: var(--panel); }
+th, td { padding: 7px 12px; border: 1px solid var(--rule); text-align: right; white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; white-space: normal; }
+th { background: var(--unknown-soft); font-weight: 650; }
+tr.ours td { font-weight: 650; background: var(--query-soft); }
+tfoot td { font-weight: 650; }
+.tablewrap { overflow-x: auto; }
+
+@media (max-width: 960px) {
+  main { grid-template-columns: minmax(0, 1fr); }
+  .query { position: static; max-height: none; padding: 20px 16px 28px; }
+  .results { border-left: 0; border-top: 1px solid var(--rule); padding: 20px 16px 40px; min-height: 0; }
+  .bar, .numbers { padding-inline: 16px; }
+  .bar .corpus { white-space: normal; }
+  .rankers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rk { border-top: 1px solid var(--rule); }
+  .rk:nth-child(-n+2) { border-top: 0; }
+  .rk:nth-child(odd) { border-left: 0; }
+  .rk:last-child { grid-column: 1 / -1; }
+  .row { grid-template-columns: 48px minmax(0, 1fr); }
+  .lane { flex-direction: column; align-items: flex-start; row-gap: 0; }
+  .link { flex: none; width: 2px; height: 14px; min-width: 0; margin: 2px 0 2px 10px; }
+  .link.dashed { background: repeating-linear-gradient(var(--lane) 0 4px, transparent 4px 8px); }
+  .lane::before { left: -31px; width: 31px; bottom: auto; top: -590px; height: 601px; }
+  .stop { white-space: normal; }
+  .pos { flex-wrap: wrap; gap: 4px 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  * { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+<!--
+THESIS: every result is one line of history: the issue, the pull request that fixed it and the
+  release that shipped it sit on one lane off a ranked trunk. Refuses the card list of a search page.
+OWN-WORLD: git-graph. Cool white ground, ink trunk, 2px rails, round nodes, pointed tag labels.
+  Violet = the query and what a result shares with it; green = shipped; ochre = merged, unshipped;
+  slate = unknown. System sans for UI, monospace only for code.
+STORY: paste a crash, see how it was read, see which issues share its frames, see where the fix
+  shipped, then flip the ranker and watch the rows change places.
+FIRST VIEWPORT: left, the traceback box with Search under it and the parsed stack below; right, the
+  five-way ranker switch above the ranked trunk of result lanes. Before a search the right side
+  shows one annotated lane as the legend.
+FORM: git commit graph, position 5 of 7 on the ordered list; seed 7ab1ffe4. Raises: rows rerank in
+  place (gate board); ruled dense rows instead of cards (high-density web).
+FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the
+  verdict, DESIGN.md, and every shipping raster carrying its provenance
+-->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-open" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="11" cy="11" r="2.5" fill="currentColor"/></symbol>
+    <symbol id="i-closed" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7.2 11.3l2.6 2.6 5-5.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-pr" viewBox="0 0 22 22"><circle cx="11" cy="11" r="10" fill="currentColor"/><circle cx="7.5" cy="6.8" r="1.8" fill="none" stroke="#fff" stroke-width="1.6"/><circle cx="7.5" cy="15.2" r="1.8" fill="none" stroke="#fff" stroke-width="1.6"/><circle cx="14.8" cy="11" r="1.8" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M7.5 8.6v4.8M7.5 9c0 2 2.5 2 5.5 2" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-none" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3.2 3"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 12 12"><path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </defs>
+</svg>
+
+<header class="bar">
+  <h1>tbsearch</h1>
+  <p class="what">Paste a Python traceback. Get the GitHub issues that report the same failure, with the pull request that fixed it and the first release that contains the fix.</p>
+  <p class="corpus" id="corpus"></p>
+  <a href="#numbers">Corpus and evaluation numbers</a>
+</header>
+
+<main>
+  <section class="query" aria-labelledby="q-h">
+    <h2 id="q-h">Your traceback</h2>
+    <form id="form">
+      <label class="sr" for="text">Traceback text</label>
+      <textarea id="text" spellcheck="false" autocomplete="off" placeholder='Traceback (most recent call last):
+  File "script.py", line 3, in <module>
+    ...
+ValueError: ...'></textarea>
+      <div class="actions">
+        <button class="btn primary" id="go" type="submit">Search</button>
+        <button class="btn" id="clear" type="button">Clear</button>
+        <span class="hint">Ctrl + Enter</span>
+      </div>
+    </form>
+    <div class="examples" id="examples" hidden>
+      <p>Or take one from an issue in the corpus. That issue is hidden from the results.</p>
+      <ul id="ex-list"></ul>
+    </div>
+    <div class="parsed" id="parsed" hidden></div>
+  </section>
+
+  <section class="results" aria-labelledby="r-h">
+    <h2 id="r-h">Ranking</h2>
+    <div class="rankers" id="rankers" role="group" aria-label="Ranker"></div>
+    <p class="status" id="status" aria-live="polite"></p>
+    <div id="known"></div>
+    <div id="error"></div>
+    <ol class="rows" id="rows"></ol>
+    <div class="empty" id="empty">
+      <p>Each result is drawn as a line of history. Read it left to right:</p>
+      <ol class="rows">
+        <li class="row released">
+          <div><div class="rank">1</div></div>
+          <div>
+            <div class="title">The issue that reports the same failure</div>
+            <div class="where"><span class="mono">owner/repo #1234</span></div>
+            <div class="lane">
+              <span class="stop"><svg><use href="#i-closed"/></svg>the issue, when it was opened</span>
+              <span class="link"></span>
+              <span class="stop"><svg><use href="#i-pr"/></svg>the pull request that closed it</span>
+              <span class="link"></span>
+              <span class="tag">first release with the fix</span>
+            </div>
+          </div>
+        </li>
+      </ol>
+      <ul class="legend">
+        <li><span class="swatch" style="background:var(--shipped)"></span>The fix is in a release.</li>
+        <li><span class="swatch" style="background:var(--merged)"></span>The fix is merged, but no release contains it yet.</li>
+        <li><span class="swatch" style="background:var(--unknown)"></span>No linked pull request, or the release is unknown. We do not guess.</li>
+        <li><span class="swatch" style="background:var(--query)"></span>Your traceback, and the frames a result shares with it.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<section class="numbers" id="numbers" aria-label="Corpus and evaluation numbers">
+  <div class="inner">
+    <div id="n-corpus"></div>
+    <div id="n-eval"></div>
+  </div>
+</section>
+
+<script>
+"use strict";
+const RANKERS = {
+  bm25_raw: ["Keyword BM25", "baseline: title and body words"],
+  bm25_tb:  ["Traceback BM25", "exception, message, frame tokens"],
+  dense:    ["Dense E5", "embedding of the text"],
+  tbsim:    ["Frame alignment", "weighted alignment of library frames"],
+  rrf:      ["Fused", "all of them, reciprocal rank fusion"],
+};
+const SHORT = { bm25_raw: "keyword", bm25_tb: "traceback BM25", dense: "dense", tbsim: "alignment", rrf: "fused" };
+const $ = (id) => document.getElementById(id);
+const state = { info: null, result: null, method: "rrf", exampleId: null, exampleText: null, rowEls: new Map() };
+
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") n.className = v; else if (k === "text") n.textContent = v; else n.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) n.append(kid);
+  return n;
+}
+function icon(name) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const u = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  u.setAttribute("href", "#" + name); s.append(u); s.setAttribute("aria-hidden", "true");
+  return s;
+}
+function ghLink(url, text) {
+  const ok = typeof url === "string" && url.startsWith("https://github.com/");
+  return ok ? el("a", { href: url, target: "_blank", rel: "noopener", text }) : el("span", { text });
+}
+const fmtDate = (iso) => iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "";
+const fmtInt = (n) => Number(n).toLocaleString("en-US");
+const plural = (n, one, many) => `${fmtInt(n)} ${n === 1 ? one : many}`;
+
+/* ---------- frames ---------- */
+function frameItem(f, extraClass) {
+  const user = f.kind === "user";
+  const body = user
+    ? [el("span", { class: "frame" }, el("span", { class: "fn", text: f.func || "?" }),
+         el("span", { class: "mod", text: " in " + (f.path || "").split(/[\\/]/).pop() })),
+       el("div", { class: "tagline", text: "reporter's own code, not used for matching" })]
+    : [el("span", { class: "frame" }, el("span", { class: "mod", text: f.module + ":" }), el("span", { class: "fn", text: f.func }))];
+  return el("li", { class: [user ? "user" : "", extraClass || ""].join(" ").trim(), "data-key": user ? null : f.key }, body);
+}
+function excItem(seg, extraClass) {
+  return el("li", { class: "exc " + (extraClass || "") },
+    el("div", { class: "exc-type", text: seg.exc_type || "(no exception line)" }),
+    seg.message ? el("div", { class: "exc-msg", text: seg.message }) : null);
+}
+function renderParsed(segs) {
+  const box = $("parsed");
+  box.replaceChildren();
+  box.hidden = false;
+  box.append(el("h2", { text: "How it was read" }));
+  if (!segs.length) {
+    box.append(el("p", { class: "note", text: "No Python traceback found in this text. We search the words only, so the two traceback rankers are off." }));
+    return;
+  }
+  const lib = segs.reduce((n, s) => n + s.frames.filter((f) => f.kind !== "user").length, 0);
+  const user = segs.reduce((n, s) => n + s.frames.filter((f) => f.kind === "user").length, 0);
+  box.append(el("p", { class: "note", text:
+    `${plural(lib, "library frame", "library frames")} kept, ${plural(user, "frame", "frames")} of the reporter's own code ignored. ` +
+    "Python prints the most recent call last, so frames nearest the exception weigh most." }));
+  const ol = el("ol", { class: "stack" });
+  segs.forEach((seg, i) => {
+    if (i > 0) ol.append(el("li", { class: "gap", text: seg.chained === "cause" ? "which was the direct cause of" : "while handling that, another exception" }));
+    seg.frames.forEach((f) => ol.append(frameItem(f)));
+    ol.append(excItem(seg));
+  });
+  box.append(ol);
+}
+
+/* ---------- result rows ---------- */
+function laneFor(h) {
+  const stops = [];
+  const stateText = h.state === "open" ? "open" : (h.state_reason ? `closed (${h.state_reason.replace(/_/g, " ")})` : "closed");
+  stops.push(el("span", { class: "stop" }, icon(h.state === "open" ? "i-open" : "i-closed"),
+    el("span", {}, ghLink(h.url, "#" + h.number), el("span", { class: "dim", text: ` opened ${fmtDate(h.created_at)}, ${stateText}` }))));
+  if (!h.fix) {
+    stops.push(el("span", { class: "link dashed" }),
+      el("span", { class: "stop" }, icon("i-none"), el("span", { class: "dim", text: "no linked pull request" })));
+    return stops;
+  }
+  const pr = h.fix.prs.find((p) => p.url === h.fix.fix_pr) || h.fix.prs[0];
+  const extra = h.fix.prs.length - 1;
+  stops.push(el("span", { class: "link" }),
+    el("span", { class: "stop" }, icon("i-pr"),
+      el("span", {}, ghLink(pr.url, "PR #" + pr.pr),
+        el("span", { class: "dim", text: (pr.merged_at ? ` merged ${fmtDate(pr.merged_at)}` : "") + (extra > 0 ? `, +${extra} more` : "") }))));
+  if (h.fix.fixed_in) {
+    stops.push(el("span", { class: "link" }), el("span", { class: "stop" }, el("span", { class: "dim", text: "first released in" }), el("span", { class: "tag", text: h.fix.fixed_in })));
+  } else {
+    stops.push(el("span", { class: "link dashed" }),
+      el("span", { class: "stop" }, el("span", { class: "tag none", text: h.fix.status === "unreleased" ? "not in a release yet" : "release unknown" })));
+  }
+  return stops;
+}
+function meter(label, v) {
+  const fill = el("u"); fill.style.width = Math.round(Math.max(0, Math.min(1, v)) * 100) + "%";
+  return el("span", { class: "meter" }, label + " ", el("i", {}, fill), el("b", { text: v.toFixed(2) }));
+}
+function buildRow(h, qsegs) {
+  const status = h.fix ? h.fix.status : "nofix";
+  const row = el("li", { class: "row " + status, "data-id": h.id });
+  const body = el("div");
+  body.append(
+    el("div", { class: "title" }, ghLink(h.url, h.title)),
+    el("div", { class: "where" }, el("span", { class: "mono", text: `${h.repo} #${h.number}` }),
+      h.known_duplicate ? el("span", { class: "dup", text: "maintainers marked this the same bug" }) : null),
+    el("div", { class: "lane" }, laneFor(h)));
+  const ev = el("div", { class: "evidence" });
+  ev.append(el("span", { class: "pos" }, Object.keys(RANKERS).filter((m) => state.result.methods[m]).map((m) =>
+    el("span", { "data-m": m, text: `${SHORT[m]} ${h.ranks[m] ? "#" + h.ranks[m] : "none"}` }))));
+  if (h.tb) ev.append(meter("frames", h.tb.frames), meter("exception type", h.tb.type), meter("message", h.tb.message));
+  body.append(ev);
+  if (h.match) {
+    const qTypes = new Set(qsegs.map((s) => s.exc_type));
+    const panel = el("div", { class: "frames", hidden: "" });
+    const ol = el("ol", { class: "stack" });
+    h.match.frames.forEach((f) => ol.append(frameItem(f, f.shared ? "shared" : "")));
+    ol.append(excItem(h.match, qTypes.has(h.match.exc_type) ? "same" : ""));
+    panel.append(ol);
+    const total = h.match.frames.filter((f) => f.kind !== "user").length;
+    const btn = el("button", { class: "more", type: "button", "aria-expanded": "false" }, icon("i-chev"),
+      `Traceback in this issue: ${h.match.n_shared} of ${plural(total, "library frame", "library frames")} shared with yours`);
+    btn.addEventListener("click", () => {
+      const open = btn.getAttribute("aria-expanded") !== "true";
+      btn.setAttribute("aria-expanded", String(open)); panel.hidden = !open;
+    });
+    body.append(btn, panel);
+  } else {
+    body.append(el("div", { class: "tagline", style: "margin-top:10px", text: qsegs.length ? "This issue has no parseable traceback; it matched on text." : "" }));
+  }
+  row.append(el("div", {}, el("div", { class: "rank" })), body);
+  return row;
+}
+
+function showMethod(method, animate) {
+  const r = state.result;
+  if (!r) return;
+  if (!r.methods[method]) method = r.methods.rrf ? "rrf" : "bm25_raw";
+  state.method = method;
+  document.querySelectorAll(".rk").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.m === method));
+    b.disabled = !r.methods[b.dataset.m];
+  });
+  const list = $("rows");
+  const before = new Map();
+  if (animate) for (const n of list.children) before.set(n.dataset.id, n.getBoundingClientRect().top);
+  const ids = r.methods[method];
+  list.replaceChildren(...ids.map((id, i) => {
+    const row = state.rowEls.get(id);
+    row.querySelector(".rank").textContent = i + 1;
+    row.querySelectorAll(".pos span").forEach((s) => s.classList.toggle("cur", s.dataset.m === method));
+    return row;
+  }));
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (animate && !reduce) {
+    for (const n of list.children) {
+      const old = before.get(n.dataset.id);
+      const now = n.getBoundingClientRect().top;
+      const frames = old === undefined
+        ? [{ opacity: 0, transform: "translateX(24px)" }, { opacity: 1, transform: "none" }]
+        : [{ transform: `translateY(${old - now}px)` }, { transform: "none" }];
+      if (old === undefined || Math.abs(old - now) > 1) {
+        n.style.zIndex = old === undefined ? 0 : 1;
+        n.animate(frames, { duration: 520, easing: "cubic-bezier(.16,1,.3,1)" }).onfinish = () => { n.style.zIndex = ""; };
+      }
+    }
+  }
+  const [name] = RANKERS[method];
+  const status = $("status");
+  status.replaceChildren(
+    `Searched ${plural(r.n_docs, "issue", "issues")} in `, el("b", { text: `${r.ms} ms` }), `. Showing `,
+    el("b", { text: name }), ids.length ? `, top ${ids.length}.` : ": no issue matched.",
+    r.excluded ? ` ${r.excluded} is hidden, because the query came from it.` : "");
+  const known = $("known");
+  known.replaceChildren();
+  for (const [id, ranks] of Object.entries(r.known_duplicates || {})) {
+    const rank = ranks[method];
+    known.append(el("p", { class: "known" }, "Maintainers marked the source issue a duplicate of ", el("b", { text: id }),
+      rank ? `. ${name} ranks it ` : `. ${name} does not have it in its top 100.`, rank ? el("b", { text: "#" + rank }) : null, rank ? "." : ""));
+  }
+}
+
+async function search() {
+  const text = $("text").value;
+  $("error").replaceChildren();
+  if (!text.trim()) { $("text").focus(); return; }
+  const exclude = state.exampleId && text === state.exampleText ? state.exampleId : null;
+  const go = $("go");
+  go.disabled = true; go.textContent = "Searching";
+  try {
+    const resp = await fetch("/api/search", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, k: 10, exclude_id: exclude }) });
+    if (!resp.ok) throw new Error(`the server answered ${resp.status}`);
+    const r = await resp.json();
+    state.result = r;
+    state.rowEls = new Map(Object.values(r.hits).map((h) => [h.id, buildRow(h, r.query)]));
+    $("empty").hidden = true;
+    document.querySelector(".query").classList.add("has-result");
+    renderParsed(r.query);
+    $("rows").replaceChildren();
+    showMethod(state.method, false);
+    const first = $("rows").querySelector(".more");
+    if (first) first.click();
+  } catch (e) {
+    $("error").replaceChildren(el("p", { class: "error", text: `Search failed: ${e.message}. Check that "tbsearch serve" is still running, then search again.` }));
+  } finally {
+    go.disabled = false; go.textContent = "Search";
+  }
+}
+
+/* ---------- numbers ---------- */
+function table(head, rows, foot) {
+  const t = el("table");
+  t.append(el("thead", {}, el("tr", {}, head.map((h) => el("th", { scope: "col", text: h })))));
+  t.append(el("tbody", {}, rows.map((r) => el("tr", { class: r.cls || null }, r.cells.map((c) => el("td", { text: c }))))));
+  if (foot) t.append(el("tfoot", {}, el("tr", {}, foot.map((c) => el("td", { text: c })))));
+  return el("div", { class: "tablewrap" }, t);
+}
+function renderNumbers(info) {
+  $("corpus").replaceChildren(el("b", { text: fmtInt(info.n_docs) }), ` ${info.n_docs === 1 ? "issue" : "issues"} from `,
+    el("b", { text: fmtInt(info.repos.length) }), ` ${info.repos.length === 1 ? "repository" : "repositories"}, `,
+    el("b", { text: fmtInt(info.n_with_traceback) }), " with a traceback");
+  const c = $("n-corpus");
+  c.replaceChildren(el("h2", { text: "Corpus" }),
+    el("p", { class: "sub", text: `Index "${info.index}", built ${info.built_at || "at an unknown time"}. ` +
+      (info.dense_model ? `Dense model: ${info.dense_model}.` : "No dense embeddings loaded.") }));
+  const s = info.stats;
+  if (s && s.per_repo) {
+    const rows = Object.entries(s.per_repo).map(([repo, v]) => ({ cells: [repo, fmtInt(v.issues ?? 0), fmtInt(v.with_traceback ?? 0), fmtInt((v.duplicate_marks ?? 0) + (v.closing_marks ?? 0)), fmtInt(v.pairs_kept ?? 0)] }));
+    c.append(table(["Repository", "Issues", "With a traceback", "Duplicate marks", "Test pairs"], rows,
+      ["All", fmtInt(s.issues), fmtInt(s.issues_with_traceback), "", fmtInt(s.duplicate_pairs)]));
+  } else {
+    c.append(el("p", { class: "sub", text: "No stats.json next to this index. Run \"tbsearch build\" to write it." }));
+  }
+  const f = info.fixes;
+  c.append(el("p", { class: "sub", style: "margin-top:14px", text:
+    `Issues linked to a fixing pull request: ${fmtInt(f.released + f.unreleased + f.unknown)} ` +
+    `(${fmtInt(f.released)} in a release, ${fmtInt(f.unreleased)} merged but unreleased, ${fmtInt(f.unknown)} release unknown).` }));
+
+  const e = $("n-eval");
+  e.replaceChildren(el("h2", { text: "Evaluation" }));
+  if (!info.eval) {
+    e.append(el("p", { class: "sub", text:
+      "No evaluation run exists for this index yet, so there are no numbers to show. " +
+      "The table appears here after \"tbsearch evaluate --ltr --name main\"." }));
+    return;
+  }
+  const ev = info.eval;
+  e.append(el("p", { class: "sub", text:
+    `Run "${ev.name}": ${plural(ev.n_test, "test query", "test queries")} (${fmtInt(ev.n_dev)} older ones used for tuning). ` +
+    "Each query is an issue a maintainer marked as a duplicate; the target is the original. " +
+    "Duplicate marks are incomplete, so recall is a lower bound." }));
+  const num = (v) => (typeof v === "number" ? v.toFixed(3) : "");
+  const rows = Object.entries(ev.metrics).sort((a, b) => (b[1].MRR || 0) - (a[1].MRR || 0)).map(([m, v]) => ({
+    cls: m === "rrf" ? "ours" : null,
+    cells: [RANKERS[m] ? RANKERS[m][0] : m, num(v.MRR), num(v["R@1"]), num(v["R@10"]), num(v["nDCG@10"]),
+      m === "bm25_raw" ? "" : (v.p_vs_bm25_raw == null ? "tied" : Number(v.p_vs_bm25_raw).toPrecision(2))] }));
+  e.append(table(["Method", "MRR", "R@1", "R@10", "nDCG@10", "p vs keyword"], rows));
+}
+
+/* ---------- start ---------- */
+function buildRankers(available) {
+  $("rankers").replaceChildren(...Object.entries(RANKERS).map(([m, [name, sub]]) => {
+    const b = el("button", { class: "rk", type: "button", "data-m": m, "aria-pressed": String(m === state.method) },
+      el("b", { text: name }), el("span", { text: available.includes(m) ? sub : "not built in this index" }));
+    b.disabled = !available.includes(m);
+    b.addEventListener("click", () => { if (state.result) showMethod(m, true); else { state.method = m; buildRankers(available); } });
+    return b;
+  }));
+}
+function setExample(ex, btn) {
+  state.exampleId = ex.id; state.exampleText = ex.text;
+  $("text").value = ex.text; $("text").scrollTop = $("text").scrollHeight;
+  document.querySelectorAll(".ex").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+  search();
+}
+async function init() {
+  buildRankers(Object.keys(RANKERS));
+  try {
+    const info = await (await fetch("/api/info")).json();
+    state.info = info;
+    buildRankers(info.methods);
+    renderNumbers(info);
+    const examples = await (await fetch("/api/examples")).json();
+    if (examples.length) {
+      $("examples").hidden = false;
+      $("ex-list").replaceChildren(...examples.map((ex) => {
+        const b = el("button", { class: "ex", type: "button", "aria-pressed": "false" },
+          el("b", { text: ex.exc_type.split(".").pop() }),
+          el("span", { text: ex.id.split("/").pop() + (ex.has_known_duplicate ? ", marked duplicate" : "") }));
+        b.addEventListener("click", () => setExample(ex, b));
+        return el("li", {}, b);
+      }));
+    }
+  } catch (e) {
+    $("error").replaceChildren(el("p", { class: "error", text: "Could not load the index information. Check that \"tbsearch serve\" is running, then reload." }));
+  }
+}
+$("form").addEventListener("submit", (e) => { e.preventDefault(); search(); });
+$("text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); search(); } });
+$("text").addEventListener("input", () => {
+  if (state.exampleText !== null && $("text").value !== state.exampleText)
+    document.querySelectorAll(".ex").forEach((b) => b.setAttribute("aria-pressed", "false"));
+});
+$("clear").addEventListener("click", () => {
+  $("text").value = ""; state.result = null; state.exampleId = state.exampleText = null; state.rowEls = new Map();
+  $("rows").replaceChildren(); $("status").replaceChildren(); $("known").replaceChildren(); $("error").replaceChildren();
+  $("parsed").hidden = true; $("empty").hidden = false;
+  document.querySelector(".query").classList.remove("has-result");
+  document.querySelectorAll(".ex").forEach((b) => b.setAttribute("aria-pressed", "false"));
+  buildRankers(state.info ? state.info.methods : Object.keys(RANKERS));
+  $("text").focus();
+});
+/* the same frame lights up everywhere it appears (query stack and results) */
+document.addEventListener("mouseover", (e) => {
+  const t = e.target.closest && e.target.closest("[data-key]");
+  document.querySelectorAll("[data-key].lit").forEach((n) => n.classList.remove("lit"));
+  if (t) document.querySelectorAll("[data-key]").forEach((n) => { if (n.dataset.key === t.dataset.key) n.classList.add("lit"); });
+});
+init();
+</script>
+</body>
+</html>

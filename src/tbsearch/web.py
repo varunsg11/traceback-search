@@ -1,0 +1,222 @@
+"""Web demo: a FastAPI app that serves one static page and a small JSON API.
+
+  GET  /              the page (static/index.html)
+  GET  /api/info      corpus statistics, the list of rankers, the latest evaluation run
+  GET  /api/examples  tracebacks taken from the corpus, to try without pasting
+  POST /api/search    {"text", "k", "exclude_id"} -> every ranking for the query
+
+The payload builders (info_payload, examples_payload, search_payload) do not import FastAPI,
+so they are tested directly.
+"""
+# Written with help from Claude (AI assistant).
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from . import config, tbparse
+from .corpus import read_jsonl
+from .rank import Searcher
+from .similarity import frame_keys, segment_similarity
+
+STATIC = Path(__file__).parent / "static"
+# Order shown in the page; "rrf" is the fused ranking, "bm25_raw" the keyword baseline.
+METHODS = ["bm25_raw", "bm25_tb", "dense", "tbsim", "rrf"]
+MAX_TEXT = 200_000
+
+
+def _segment_view(seg: tbparse.Segment) -> dict:
+    return {"exc_type": seg.exc_type, "message": seg.message[:400], "chained": seg.chained,
+            "frames": [{"module": f.module, "func": f.func_short, "kind": f.kind, "key": f.key,
+                        "path": f.path, "lineno": f.lineno} for f in seg.frames]}
+
+
+def _best_match(searcher: Searcher, qsegs: list[tbparse.Segment], doc: int) -> dict | None:
+    """The candidate segment that scores highest against the query, with its shared frames."""
+    idf = searcher.idf["normalized" if searcher.params.normalized else "raw"]
+    best, best_score = None, -1.0
+    for q in qsegs:
+        for d in searcher.segments[doc]:
+            s = segment_similarity(q, d, idf, searcher.params)["score"]
+            if s > best_score:
+                best, best_score = (q, d), s
+    if best is None:
+        return None
+    q, d = best
+    shared = set(frame_keys(q, True))
+    view = _segment_view(d)
+    for f in view["frames"]:
+        f["shared"] = f["kind"] in ("lib", "stdlib") and f["key"] in shared
+    view["n_shared"] = sum(f["shared"] for f in view["frames"])
+    return view
+
+
+def load_relevance(processed: Path | None = None) -> dict[str, set[str]]:
+    """query issue id -> ids that maintainers marked as the same bug (from duplicates.jsonl)."""
+    from .evaluate import load_queries
+
+    return {q["query"]: set(q["relevant"]) for q in load_queries(processed or config.PROCESSED)}
+
+
+def search_payload(searcher: Searcher, text: str, k: int = 10, exclude_id: str | None = None,
+                   relevance: dict[str, set[str]] | None = None) -> dict:
+    """Top-k of every ranker for one query, plus what is needed to explain each hit.
+
+    exclude_id hides one issue from the results. The page sends it when the query is an example
+    taken from that issue, the same way the evaluation removes the query issue from the index.
+    """
+    k = max(1, min(int(k), 50))
+    text = text[:MAX_TEXT]
+    t0 = time.perf_counter()
+    qsegs = searcher.parse_query(text)
+    exclude = {searcher.pos[exclude_id]} if exclude_id in searcher.pos else set()
+    ids, details = searcher.rankings(text, exclude=exclude, qsegs=qsegs)
+    ms = (time.perf_counter() - t0) * 1000
+
+    methods = {m: ids[m][:k] for m in METHODS if m in ids}
+    ranks = {m: {d: r for r, d in enumerate(ids[m], start=1)} for m in methods}
+    known = (relevance or {}).get(exclude_id or "", set())
+    hits = {}
+    for d in sorted({d for top in methods.values() for d in top}):
+        meta, det = searcher.meta[d], details.get(d, {})
+        fix = searcher.fixes.get(meta["id"])
+        hits[meta["id"]] = {
+            "id": meta["id"], "repo": meta["repo"], "number": meta["number"], "title": meta["title"],
+            "url": meta["url"], "state": meta["state"], "state_reason": meta.get("state_reason"),
+            "created_at": meta.get("created_at"),
+            "ranks": {m: ranks[m][d] for m in methods if d in ranks[m]},
+            "tb": {key: round(det["tb_components"][key], 4)
+                   for key in ("score", "frames", "type", "message")} if "tb_components" in det else None,
+            "match": _best_match(searcher, qsegs, d) if qsegs and searcher.segments[d] else None,
+            "fix": {"status": fix["status"], "fixed_in": fix.get("fixed_in"), "fix_pr": fix["fix_pr"],
+                    "prs": [{"repo": p["repo"], "pr": p["pr"], "url": p["url"],
+                             "merged_at": p.get("merged_at")} for p in fix["prs"]]} if fix else None,
+            "known_duplicate": meta["id"] in known,
+        }
+    return {"ms": round(ms, 1), "n_docs": len(searcher.meta) - len(exclude),
+            "query": [_segment_view(s) for s in qsegs],
+            "methods": {m: [searcher.meta[d]["id"] for d in top] for m, top in methods.items()},
+            "hits": hits, "excluded": exclude_id if exclude else None,
+            # rank of each maintainer-marked duplicate in every ranker (None: not in the top 100)
+            "known_duplicates": {i: {m: ranks[m].get(searcher.pos[i]) for m in methods}
+                                 for i in sorted(known) if i in searcher.pos}}
+
+
+def demo_order(index: str) -> list[str]:
+    """Test queries of the latest evaluation, those where the fused ranking does best against the
+    BM25 baseline first. Used only to choose the example buttons; the page's numbers section
+    still shows the averages over all test queries."""
+    ev = _latest_eval(index)
+    path = config.RUNS / ev["name"] / "per_query.jsonl" if ev else None
+    if not path or not path.exists():
+        return []
+    rows = list(read_jsonl(path))
+    rows.sort(key=lambda r: (-(r["rrf"]["rr"] - r["bm25_raw"]["rr"]), -r["rrf"]["rr"]))
+    return [r["query"] for r in rows if r["rrf"]["rr"] >= 1 / 3]
+
+
+def examples_payload(searcher: Searcher, relevance: dict[str, set[str]] | None = None,
+                     n: int = 4, preferred: list[str] | None = None) -> list[dict]:
+    """Tracebacks from indexed issues, at most one per exception type, spread over repositories.
+    `preferred` ids come first (see demo_order), then other duplicate-marked issues, because for
+    those we know which issue the search should find."""
+    relevance = relevance or {}
+    rank = {i: r for r, i in enumerate(preferred or [])}
+    order = sorted(range(len(searcher.meta)),
+                   key=lambda d: (rank.get(searcher.meta[d]["id"], len(rank)),
+                                  searcher.meta[d]["id"] not in relevance, d))
+    n_repos = len({m["repo"] for m in searcher.meta})
+    picked, seen_types, seen_repos = [], set(), set()
+    for d in order:
+        segs = searcher.segments[d]
+        if not segs or not segs[-1].raw or not segs[-1].matched_frames() or not segs[-1].exc_type:
+            continue
+        last, repo = segs[-1], searcher.meta[d]["repo"]
+        if last.exc_type in seen_types or (repo in seen_repos and len(seen_repos) < min(n, n_repos)):
+            continue
+        seen_types.add(last.exc_type)
+        seen_repos.add(repo)
+        meta = searcher.meta[d]
+        picked.append({"id": meta["id"], "exc_type": last.exc_type,
+                       "text": "\n\n".join(s.raw for s in segs),
+                       "has_known_duplicate": meta["id"] in relevance})
+        if len(picked) == n:
+            break
+    return picked
+
+
+def _latest_eval(index: str) -> dict | None:
+    """The newest runs/<name>/metrics.json computed on this index with all duplicate labels
+    (runs made with --labels strict are a robustness check, not the headline table)."""
+    runs = sorted(config.RUNS.glob("*/metrics.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in runs:
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        if summary.get("index") == index and summary.get("labels", "all") == "all":
+            return {"name": path.parent.name, "n_test": summary["n_test"], "n_dev": summary["n_dev"],
+                    "mode": summary["mode"], "metrics": summary["metrics"],
+                    "params": summary.get("params"),
+                    "cross_repo_queries": summary.get("cross_repo_queries")}
+    return None
+
+
+def info_payload(searcher: Searcher, index: str) -> dict:
+    stats_path = Path(searcher.cfg.get("processed", config.PROCESSED)) / "stats.json"
+    stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else None
+    fixes = {"released": 0, "unreleased": 0, "unknown": 0}
+    for f in searcher.fixes.values():
+        fixes[f["status"]] = fixes.get(f["status"], 0) + 1
+    return {"index": index, "n_docs": len(searcher.meta),
+            "n_with_traceback": sum(bool(s) for s in searcher.segments),
+            "repos": sorted({m["repo"] for m in searcher.meta}),
+            "dense_model": searcher.cfg.get("dense_model") if searcher.dense is not None else None,
+            "built_at": searcher.cfg.get("built_at"),
+            "methods": [m for m in METHODS if m != "dense" or searcher.dense is not None],
+            "stats": stats, "fixes": fixes, "eval": _latest_eval(index)}
+
+
+def create_app(index: str = "default", use_dense: bool = True):
+    from fastapi import Body, FastAPI, HTTPException
+    from fastapi.responses import FileResponse
+
+    searcher = Searcher(index, use_dense=use_dense)
+    ev = _latest_eval(index)
+    if ev and ev.get("params"):  # rank with the weights tuned on the dev queries, as in the evaluation
+        from .similarity import SimParams
+
+        searcher.params = SimParams(**ev["params"])
+    if searcher.dense is not None:
+        searcher._dense_scores("warm up")  # load E5 now, so the first query is not slow
+    relevance = load_relevance()
+    preferred = demo_order(index)
+
+    app = FastAPI(title="tbsearch", docs_url=None, redoc_url=None)
+
+    @app.get("/")
+    def page():
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/info")
+    def info():
+        return info_payload(searcher, index)
+
+    @app.get("/api/examples")
+    def examples():
+        return examples_payload(searcher, relevance, preferred=preferred)
+
+    @app.post("/api/search")
+    def search(q: dict = Body(...)):  # sync handler: FastAPI runs it in a worker thread
+        text, k, exclude_id = q.get("text"), q.get("k", 10), q.get("exclude_id")
+        if not isinstance(text, str) or not isinstance(k, int) or not isinstance(exclude_id, (str, type(None))):
+            raise HTTPException(422, "expected {text: str, k: int, exclude_id: str | null}")
+        return search_payload(searcher, text, k, exclude_id, relevance)
+
+    return app
+
+
+def cmd_serve(args) -> None:
+    import uvicorn
+
+    app = create_app(args.index, use_dense=not args.no_dense)
+    print(f"tbsearch demo: http://{args.host}:{args.port}")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

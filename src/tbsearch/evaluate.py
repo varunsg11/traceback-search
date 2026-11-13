@@ -32,8 +32,10 @@ BASELINE = "bm25_raw"
 GRID = {"alpha": [0.5, 1.0, 2.0], "w_frames": [0.4, 0.6, 0.8]}
 
 
-def load_queries(processed: Path = config.PROCESSED) -> list[dict]:
-    pairs = list(read_jsonl(processed / "duplicates.jsonl"))
+def load_queries(processed: Path = config.PROCESSED, labels: str = "all") -> list[dict]:
+    """labels="strict" keeps only GitHub's exact "Duplicate of #N" marks (see corpus.py)."""
+    pairs = [p for p in read_jsonl(processed / "duplicates.jsonl")
+             if labels == "all" or p.get("source", "strict") == "strict"]
     cluster = defaultdict(set)
     for p in pairs:
         cluster[p["original"]].update([p["original"], p["query"]])
@@ -140,10 +142,11 @@ def ltr(dev_res: list[dict], test_res: list[dict]) -> None:
 
 def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
         limit: int | None = None, no_tune: bool = False, use_ltr: bool = False,
-        github: bool = False, use_dense: bool = True, name: str | None = None) -> dict:
+        github: bool = False, use_dense: bool = True, name: str | None = None,
+        labels: str = "all") -> dict:
     searcher = Searcher(index, use_dense=use_dense)
     docs = {r["id"]: r for r in read_jsonl(config.PROCESSED / "issues.jsonl")}
-    queries = [q for q in load_queries() if q["query"] in docs]
+    queries = [q for q in load_queries(labels=labels) if q["query"] in docs]
     if limit:
         queries = queries[:limit]
     n_dev = int(len(queries) * dev_frac)
@@ -183,7 +186,7 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
 
     out = config.RUNS / (name or time.strftime("eval_%Y%m%d_%H%M%S"))
     out.mkdir(parents=True, exist_ok=True)
-    summary = {"index": index, "mode": mode, "n_dev": len(dev), "n_test": len(test),
+    summary = {"index": index, "mode": mode, "labels": labels, "n_dev": len(dev), "n_test": len(test),
                "params": asdict(searcher.params), "tuning": tuning, "metrics": metrics,
                "cross_repo_queries": sum(any(o.split("#")[0] != q["query"].split("#")[0]
                                              for o in q["originals"]) for q in test)}
@@ -213,7 +216,7 @@ def render_report(summary: dict) -> str:
 
 def main(args) -> None:
     run(args.index, args.mode, args.dev_frac, args.limit, args.no_tune, args.ltr, args.github,
-        not args.no_dense, args.name)
+        not args.no_dense, args.name, args.labels)
 
 
 def add_arguments(p) -> None:
@@ -226,3 +229,5 @@ def add_arguments(p) -> None:
     p.add_argument("--github", action="store_true", help="add the GitHub issue-search baseline (slow)")
     p.add_argument("--no-dense", action="store_true")
     p.add_argument("--name", default=None, help="run folder name under runs/")
+    p.add_argument("--labels", choices=["all", "strict"], default="all",
+                   help='strict: only exact "Duplicate of #N" marks, without closing comments')

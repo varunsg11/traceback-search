@@ -26,10 +26,46 @@ from .corpus import read_jsonl
 from .similarity import FrameIDF, frame_keys
 
 PASSAGE_CHARS = 2000
+DENSE_CHUNK = 2048  # documents per saved chunk of embeddings (about 5 minutes on a laptop CPU)
 
 
 def passage_text(row: dict) -> str:
     return f"{row['title']}\n{row['body']}"[:PASSAGE_CHARS]
+
+
+def encode_resumable(out: Path, model_name: str, ids: list[str], texts: list[str],
+                     batch_size: int = 32, device: str | None = None) -> np.ndarray:
+    """E5 embeddings (float16), encoded in chunks saved under out/dense_parts/.
+
+    On a laptop CPU the full corpus takes hours, so a rerun skips chunks already on disk. The
+    parts are reused only if the model and the document ids are the same as before.
+    """
+    import hashlib
+    import shutil
+
+    from sentence_transformers import SentenceTransformer
+
+    parts = out / "dense_parts"
+    fingerprint = hashlib.sha1("\n".join([model_name, *ids]).encode("utf-8")).hexdigest()
+    fp_path = parts / "fingerprint.txt"
+    if parts.exists() and (not fp_path.exists() or fp_path.read_text() != fingerprint):
+        shutil.rmtree(parts)
+    parts.mkdir(exist_ok=True)
+    fp_path.write_text(fingerprint)
+
+    model = SentenceTransformer(model_name, device=device)
+    chunks = []
+    starts = range(0, len(texts), DENSE_CHUNK)
+    for i in tqdm(starts, desc="dense chunks", unit="chunk"):
+        path = parts / f"{i // DENSE_CHUNK:05d}.npy"
+        if not path.exists():
+            emb = model.encode(texts[i:i + DENSE_CHUNK], batch_size=batch_size,
+                               normalize_embeddings=True, convert_to_numpy=True)
+            np.save(path, emb.astype(np.float16))
+        chunks.append(np.load(path))
+    emb = np.concatenate(chunks)
+    shutil.rmtree(parts)
+    return emb
 
 
 def build_index(name: str = "default", processed: Path = config.PROCESSED,
@@ -67,13 +103,9 @@ def build_index(name: str = "default", processed: Path = config.PROCESSED,
     (out / "idf.json").write_text(json.dumps(idf), encoding="utf-8")
 
     if dense_model:
-        from sentence_transformers import SentenceTransformer
-
-        model = SentenceTransformer(dense_model, device=device)
-        texts = ["passage: " + passage_text(r) for r in rows]
-        emb = model.encode(texts, batch_size=batch_size, normalize_embeddings=True,
-                           show_progress_bar=True, convert_to_numpy=True)
-        np.save(out / "dense.npy", emb.astype(np.float16))
+        emb = encode_resumable(out, dense_model, [r["id"] for r in rows],
+                               ["passage: " + passage_text(r) for r in rows], batch_size, device)
+        np.save(out / "dense.npy", emb)
 
     cfg = {"n_docs": len(rows), "dense_model": dense_model, "known_packages": known,
            "built_at": time.strftime("%Y-%m-%d %H:%M:%S"), "processed": str(processed)}

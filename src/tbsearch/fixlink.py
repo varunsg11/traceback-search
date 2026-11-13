@@ -139,10 +139,12 @@ def load_fixes(path: Path = config.PROCESSED / "fixes.jsonl") -> dict[str, dict]
 
 def main(args) -> None:
     only = None
-    if args.duplicates_only:
+    if args.duplicates_only or args.with_traceback:
         only = set()
         for p in read_jsonl(config.PROCESSED / "duplicates.jsonl"):
             only.add(p["original"])
+    if args.with_traceback:  # the issues the demo can return for a pasted traceback
+        only |= {r["id"] for r in read_jsonl(config.PROCESSED / "issues.jsonl") if r["segments"]}
     n = build_fixes(args.repo, clone=not args.no_clone, update=args.update, only=only)
     print(f"wrote {n} issue -> fix links to {config.PROCESSED / 'fixes.jsonl'}")
 
@@ -153,3 +155,5 @@ def add_arguments(p) -> None:
     p.add_argument("--update", action="store_true", help="fetch new tags into existing clones")
     p.add_argument("--duplicates-only", action="store_true",
                    help="only resolve originals in the duplicate test set (faster)")
+    p.add_argument("--with-traceback", action="store_true",
+                   help="resolve the test set's originals plus every issue that has a traceback")

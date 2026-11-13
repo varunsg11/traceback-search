@@ -18,16 +18,19 @@ dependencies = [
 
 [project.optional-dependencies]
 dense = ["sentence-transformers"]
-app = ["gradio"]
+app = ["fastapi", "uvicorn"]
 ltr = ["lightgbm"]
 dev = ["pytest"]
-all = ["sentence-transformers", "gradio", "lightgbm", "pytest"]
+all = ["sentence-transformers", "fastapi", "uvicorn", "lightgbm", "pytest"]
 
 [project.scripts]
 tbsearch = "tbsearch.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+tbsearch = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

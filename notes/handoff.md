@@ -1,4 +1,4 @@
-# Handoff: where things stand (Oct 17, 2026, end of day)
+# Handoff: where things stand (updated Nov 11, 2026)
 
 Start a new chat with: *"Read CLAUDE.md and notes/handoff.md, then continue from 'Next steps'."*
 
@@ -43,6 +43,14 @@ Start a new chat with: *"Read CLAUDE.md and notes/handoff.md, then continue from
     `Link` header.
   - `<...>/venv/.../site-packages` paths were being misread as user code.
   - On Windows, relative executable paths failed in `tbsearch run`.
+
+## Nov 11 update
+- `tbsearch serve` is now a FastAPI app (`web.py`) with one hand-written page (`static/index.html`); Gradio is gone
+  from the dependencies. 22 tests pass (`tests/test_web.py` is new).
+- Nothing else moved: there is still no `.env` token, no full crawl, 0 duplicate pairs and no evaluation numbers.
+  Steps 3–8 below are all still open, and M3 is due Nov 14.
+- For the demo, re-pick the example tracebacks after the full crawl. On the pandas sample no result shares a library
+  frame with the query, so the page cannot yet show its strongest evidence.
 
 ## Next steps (in order)
 1. **Submit the proposal PDF tonight** if it hasn't been submitted.

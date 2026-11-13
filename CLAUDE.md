@@ -12,6 +12,7 @@ This is a CSCE 670 (Information Storage & Retrieval, Texas A&M, Fall 2026) **pro
 - `notes/handoff.md`: where things stand and what to do next. **Read it first in a new chat.**
 - `configs/repos.txt`: the repositories to crawl.
 - `src/tbsearch/`: the package, with one module per pipeline step.
+  - `web.py` + `static/index.html` are the demo page (`serve`); `PRODUCT.md` and `DESIGN.md` describe it.
   - `cli.py` wires up the commands `crawl`, `build`, `fixlink`, `index`, `evaluate`, `search`, `run` and `serve`.
   - Run them with `.venv/Scripts/python -m tbsearch <cmd>`.
 - `tests/`: unit tests plus an end-to-end test on a synthetic crawl (`.venv/Scripts/python -m pytest`).
@@ -24,15 +25,39 @@ This is a CSCE 670 (Information Storage & Retrieval, Texas A&M, Fall 2026) **pro
     Surya Venkata Naga Sai Vignesh Guturu (saiguturu), Shri Harish Saravanan (shriharish).
   - The repo folder and GitHub repo are still named `LitSearch-CitationPPR`.
 - **Oct 17, later:** the whole pipeline is coded and tested.
-  - 19 tests pass.
+  - 19 tests pass (25 since Nov 12).
   - Live smoke test on a pandas sample (newest 2,000 issues and PRs, 3,000 comments, 445 merged PRs):
     - 258 issues, of which 13 have a traceback (12 with library frames);
     - 270 issues linked to fix PRs (56 released, 213 unreleased, 1 unknown);
     - search, `run` and `serve` all work.
   - That sample had **0 usable duplicate pairs**, because all 5 duplicate marks were on PRs. So no real evaluation
     numbers exist yet.
-- **Next:** M1 is a full crawl with a GitHub token (the 60/hour unauthenticated limit is too low), then `build` →
-  `fixlink` → `index` → `evaluate`. Update this section as phases finish.
+- **Nov 11:** the Gradio page was replaced by a FastAPI app and a hand-written page (git-graph look: each result is
+  a lane issue → fix PR → release; ranker switch; parsed frames; corpus and evaluation numbers).
+  - Checked in Chrome on the pandas sample. On that sample no result shares a library frame with the example queries,
+    so the shared-frame highlighting has only been exercised by the unit tests.
+  - The proposal names Gradio; say FastAPI in the report.
+- **Nov 12:** full crawl of the Core 4 (pandas, numpy, scikit-learn, transformers) finished with a token.
+  - `build`: 75,050 issues, 10,899 with a traceback, 296 known packages.
+  - Exact "Duplicate of #N" marks gave only 47 pairs, so `corpus.py` also accepts non-hedged maintainer closing
+    comments ("closing as duplicate of #N"): **121 pairs** (47 strict + 74 closing), 2011–2026, none cross-repo.
+    Most marks are dropped because the duplicate has no traceback (911 of them).
+  - 25 tests pass. Dense encoding saves chunks to `indexes/<name>/dense_parts/`, so a killed `index` resumes.
+  - `index` with e5-small-v2 (about 2.5 h on the laptop CPU, run in the user's own terminal).
+  - `evaluate --ltr --name main` (85 test / 36 dev queries, traceback-only queries):
+    - RRF MRR 0.373 / R@1 0.306 vs BM25 raw 0.345 / 0.247, but BM25 has the best R@10 (0.518 vs 0.482).
+    - **No method is significantly better than BM25** (RRF p = 0.46).
+    - Significant: normalization ablation (tbsim 0.337 → 0.268 without it, p = 0.009), and dense alone is worse
+      (MRR 0.182, p < 0.001). LambdaMART (36 training queries) does not help (0.314).
+    - `runs/main_strict` (`--labels strict`, 33 test queries) shows the same picture.
+  - The demo page shows the newest run with labels = all, not the strict run, and ranks with that run's tuned
+    similarity weights.
+  - `fixlink --with-traceback`: 3,043 issues linked (2,577 released, 190 unreleased, 276 unknown).
+  - Demo checked in Chrome on the full index (about 230 ms per query). Example buttons are chosen from test
+    queries where fused beats BM25 (`web.demo_order`), one per repo. Best demo: pandas#39126 (TypeError), fused
+    ranks the marked original #38947 at #1, keyword BM25 at #6. Say on stage that it is a favourable example and
+    point to the averages table.
+- **Next:** rehearse the demo, slides, report. Update this section as phases finish.
 
 ## Course context
 - **Instructor:** Yu Zhang (TAMU). He works on text mining and language models for scientific literature, and he is the
@@ -144,6 +169,9 @@ This is a CSCE 670 (Information Storage & Retrieval, Texas A&M, Fall 2026) **pro
 - **Python prints the most recent call last.** Don't port position weights from Java/C# stack-trace papers without flipping the order.
 - **Redacted paths:** reporters write paths like `<...>/venv/lib/python3.13/site-packages/pandas/...`. The
   site-packages rule must run before the `<stdin>`-style pseudo-file check. This bug was found on real data and fixed.
+- **Comment listing cap:** `/repos/{o}/{r}/issues/comments` stops at page 300 (30,000 comments); page 301 is HTTP 422
+  ("pagination is limited for this resource"). `crawl.crawl_comments` lists by `updated_at` and opens a new window
+  with `since=` at each cap. Found Nov 11; before that every repo had only its oldest 30,000 comments.
 - **Duplicate marks on PRs:** in recent pandas history every maintainer "Duplicate of #N" comment was on a PR, not an
   issue. `stats.json` counts these as `dropped_query_not_issue`.
 - **Fixed-in on new fixes:** recent main-branch fixes are often in no tag yet (status `unreleased`) or only in a

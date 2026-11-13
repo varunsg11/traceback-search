@@ -58,6 +58,17 @@ def test_duplicate_and_closing_patterns():
     assert parse_duplicate("duplicate of numpy/numpy#9", "a/b") == "numpy/numpy#9"
     assert parse_duplicate("Duplicate of https://github.com/x/y/issues/5", "a/b") == "x/y#5"
     assert parse_duplicate("I think this might be a duplicate of #1", "a/b") is None
+
+
+def test_parse_closing_duplicate():
+    from tbsearch.corpus import parse_closing_duplicate as pcd
+
+    assert pcd("Thanks! Closing as a duplicate of #42.", "a/b") == "a/b#42"
+    assert pcd("This is a duplicate of https://github.com/x/y/issues/7, so closing", "a/b") == "x/y#7"
+    assert pcd("Possible duplicate of #1?", "a/b") is None
+    assert pcd("I think this might be a duplicate of #1", "a/b") is None
+    assert pcd("Not a duplicate of #3, reopening", "a/b") is None
+    assert pcd("Closing, see #5", "a/b") is None
     assert closing_references("Fixes #10, closes pandas-dev/pandas#11. Also see #12", "a/b") == \
         ["a/b#10", "pandas-dev/pandas#11"]
 

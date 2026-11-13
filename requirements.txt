@@ -7,5 +7,6 @@ tqdm
 packaging
 sentence-transformers   # dense retrieval (E5); pulls in torch
 lightgbm                # LambdaMART (evaluate --ltr)
-gradio                  # web page (tbsearch serve)
+fastapi                 # web page (tbsearch serve)
+uvicorn
 pytest

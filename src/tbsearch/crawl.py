@@ -8,6 +8,10 @@ and keeps a state.json so an interrupted crawl resumes where it stopped.
 
 Authenticated requests are limited to 5,000 per hour (60 without a token). Repo-level endpoints
 return 100 items per request, so a big repo costs a few thousand requests in total.
+
+The repo-wide comments endpoint stops after 300 pages (30,000 comments): the 300th page has no
+"next" link. We therefore list comments by update time and, whenever a listing ends at that cap,
+start a new one with since=<last updated_at seen> (see crawl_comments).
 """
 # Written with help from Claude (AI assistant).
 from __future__ import annotations
@@ -21,6 +25,7 @@ from . import config
 from .github import GitHub
 
 ENDPOINTS = ("issues", "comments", "pulls")
+COMMENT_PAGE_CAP = 300  # observed Nov 11, 2026 on pandas, numpy, scikit-learn and transformers
 
 
 def _slim_issue(it: dict) -> dict:
@@ -66,6 +71,60 @@ def _slim_pull(p: dict) -> dict:
     }
 
 
+def crawl_comments(gh: GitHub, repo: str, out: Path, state: dict, state_path: Path,
+                   keep_all: bool = False, max_pages: int | None = None) -> int | str:
+    """Comments in windows of at most COMMENT_PAGE_CAP pages, ordered by updated_at.
+
+    Each window starts at the newest updated_at of the previous one. Comments updated in that
+    same second appear in both windows, so we skip ids already seen at the boundary.
+    """
+    key = "comments:updated"
+    st = state.get(key, {"next_url": None, "since": None, "window_pages": 0, "pages": 0,
+                         "last_updated": None, "boundary_ids": [], "done": False})
+    if st["done"]:
+        return "done earlier"
+    written, fetched = 0, 0
+    with open(out / "comments.jsonl", "a", encoding="utf-8") as f, tqdm(
+        desc=f"{repo} comments", unit="page", leave=False
+    ) as bar:
+        while not st["done"] and (max_pages is None or fetched < max_pages):
+            params = {"sort": "updated", "direction": "asc", "per_page": 100}
+            if st["since"]:
+                params["since"] = st["since"]
+            boundary = set(st["boundary_ids"]) if st["window_pages"] == 0 else set()
+            nxt = None
+            for nxt, items in gh.pages(f"/repos/{repo}/issues/comments", params,
+                                       start_url=st["next_url"],
+                                       max_pages=None if max_pages is None else max_pages - fetched):
+                for c in items:
+                    if c["id"] in boundary:
+                        continue
+                    if c.get("updated_at") != st["last_updated"]:
+                        st["last_updated"], st["boundary_ids"] = c.get("updated_at"), []
+                    st["boundary_ids"].append(c["id"])
+                    row = _slim_comment(c)
+                    if keep_all or "duplicate" in row["body"].lower():
+                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        written += 1
+                f.flush()
+                bar.update(1)
+                fetched += 1
+                st["pages"] += 1
+                st["window_pages"] += 1
+                st["next_url"] = nxt
+                if nxt is None:
+                    if st["window_pages"] >= COMMENT_PAGE_CAP and st["last_updated"]:
+                        # The listing hit GitHub's cap, not the end: open a new window.
+                        st["since"], st["window_pages"] = st["last_updated"], 0
+                    else:
+                        st["done"] = True
+                state[key] = st
+                state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")
+            if nxt is not None:  # stopped by max_pages
+                break
+    return written
+
+
 def crawl_repo(
     gh: GitHub,
     repo: str,
@@ -83,12 +142,14 @@ def crawl_repo(
 
     specs = {
         "issues": (f"/repos/{repo}/issues", {"state": "all", "sort": "created"}, _slim_issue, None),
-        "comments": (f"/repos/{repo}/issues/comments", {"sort": "created"}, _slim_comment,
-                     None if keep_all_comments else (lambda c: "duplicate" in c["body"].lower())),
         "pulls": (f"/repos/{repo}/pulls", {"state": "closed", "sort": "created"}, _slim_pull,
                   lambda p: p["merged_at"] is not None),
     }
     for name in endpoints:
+        if name == "comments":
+            counts[name] = crawl_comments(gh, repo, out, state, state_path, keep_all_comments,
+                                          max_pages)
+            continue
         path, params, slim, keep = specs[name]
         key = f"{name}:{direction}"
         st = state.get(key, {"next_url": None, "pages": 0, "done": False})
