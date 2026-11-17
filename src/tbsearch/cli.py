@@ -12,6 +12,7 @@ from . import app, corpus, crawl, evaluate, fixlink, index, web
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="tbsearch", description=__doc__)
+    #below the parser
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("crawl", help="download issues, comments and merged PRs from GitHub")
