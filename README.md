@@ -9,7 +9,7 @@ Shri Harish Saravanan (shriharish)
 Paste the traceback your program printed. The tool returns GitHub issues from popular Python libraries that report
 the same failure, ranked by how closely their tracebacks match. For each hit it shows the pull request that fixed the
 bug and the first release that contains the fix, so the answer is often "upgrade package X to version Y". It runs as
-a web page, as a search command, and as a wrapper that catches a crash and searches for it.
+a web page, as a search command, and as a wrapper that catches a crash and searches for It.
 
 Why: a traceback is mostly file paths, line numbers and memory addresses, so keyword search buries the useful part.
 Existing stack-trace similarity work (ReBucket, TraceSim, S3M, GPTrace) groups crashes inside a single product, and
