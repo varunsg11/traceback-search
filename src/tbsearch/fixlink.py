@@ -24,12 +24,15 @@ from tqdm import tqdm
 from . import config
 from .corpus import read_jsonl, write_jsonl
 
+# GitHub's closing keywords (close/closes/closed, fix/fixes/fixed, resolve/resolves/resolved)
+# followed by #N, owner/repo#N or a full issue URL.
 CLOSING = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+"
     r"(?:(?P<repo>[\w.-]+/[\w.-]+)?#(?P<num>\d+)"
     r"|https://github\.com/(?P<urepo>[\w.-]+/[\w.-]+)/issues/(?P<unum>\d+))",
     re.I,
 )
+# The version number at the end of a tag name: "v2.1.0" -> "2.1.0", "3.1.0rc0" -> "3.1.0rc0".
 TAG_VERSION = re.compile(r"(\d+(?:\.\d+){1,3}(?:(?:a|b|rc)\d+)?(?:\.post\d+)?)$")
 
 
@@ -40,6 +43,7 @@ def closing_references(text: str, repo: str) -> list[str]:
             out.append(f"{m['repo'] or repo}#{m['num']}")
         else:
             out.append(f"{m['urepo']}#{m['unum']}")
+    # dict.fromkeys removes repeats but keeps the order of first mention.
     return list(dict.fromkeys(out))
 
 
@@ -51,6 +55,7 @@ def link_pull_requests(repos: list[str] | None = None) -> dict[str, list[dict]]:
     for d in raw_repo_dirs(repos):
         repo = config.dirname_repo(d.name)
         for pr in read_jsonl(d / "pulls.jsonl"):
+            # Only merged PRs can have fixed anything.
             if not pr.get("merged_at"):
                 continue
             for issue in closing_references(f"{pr['title']}\n{pr['body']}", repo):
@@ -60,6 +65,7 @@ def link_pull_requests(repos: list[str] | None = None) -> dict[str, list[dict]]:
     return links
 
 
+# Runs one git command and captures its output; callers check returncode themselves.
 def _git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
@@ -69,6 +75,8 @@ def ensure_clone(repo: str, update: bool = False) -> Path | None:
     dest = config.CLONES / config.repo_dirname(repo)
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
+        # --filter=tree:0 downloads commits and tags but no file trees, which is all `git tag --contains`
+        # needs; --no-checkout skips writing the files to disk.
         r = _git(["clone", "--filter=tree:0", "--no-checkout", "--quiet",
                   f"https://github.com/{repo}.git", str(dest)])
         if r.returncode != 0:
@@ -81,6 +89,7 @@ def ensure_clone(repo: str, update: bool = False) -> Path | None:
 
 def tag_versions(clone: Path) -> dict[str, Version]:
     out = {}
+    # Map each tag to a parsed Version; tags without a version number are ignored.
     for tag in _git(["tag", "-l"], cwd=clone).stdout.split():
         m = TAG_VERSION.search(tag)
         if not m:
@@ -95,9 +104,12 @@ def tag_versions(clone: Path) -> dict[str, Version]:
 def first_release_containing(clone: Path, sha: str, versions: dict[str, Version]) -> tuple[str | None, bool]:
     """(lowest release tag containing sha, whether git knows the commit at all)."""
     r = _git(["tag", "--contains", sha], cwd=clone)
+    # git fails when the clone does not contain this commit.
     if r.returncode != 0:
         return None, False
     found = [versions[t] for t in r.stdout.split() if t in versions]
+    # Prefer final releases; fall back to pre-releases (e.g. 3.1.0rc0) only when no final release
+    # contains the commit yet.
     final = [v for v in found if not v.is_prerelease and not v.is_devrelease]
     pool = final or found
     return (str(min(pool)) if pool else None), True
@@ -115,10 +127,12 @@ def build_fixes(repos: list[str] | None = None, clone: bool = True, update: bool
         clone_dir = ensure_clone(repo, update) if clone else None
         versions = tag_versions(clone_dir) if clone_dir else {}
         for iid in tqdm(ids, desc=f"fixlink {repo}", unit="issue", leave=False):
+            # Several PRs can close one issue; the one in the earliest release wins.
             prs = sorted(links[iid], key=lambda p: p["merged_at"])
             best_version, best_pr, seen_commit = None, None, False
             if clone_dir:
                 for pr in prs:
+                    # A PR from another repo is not in this clone, so its release cannot be looked up here.
                     if pr["repo"] != repo or not pr["sha"]:
                         continue
                     v, known_commit = first_release_containing(clone_dir, pr["sha"], versions)
@@ -133,11 +147,13 @@ def build_fixes(repos: list[str] | None = None, clone: bool = True, update: bool
     return write_jsonl(out, rows)
 
 
+# issue id -> its row in fixes.jsonl (empty if fixlink has not been run).
 def load_fixes(path: Path = config.PROCESSED / "fixes.jsonl") -> dict[str, dict]:
     return {r["issue"]: r for r in read_jsonl(path)}
 
 
 def main(args) -> None:
+    # Looking up releases for every linked issue is slow, so these flags narrow the set of issues.
     only = None
     if args.duplicates_only or args.with_traceback:
         only = set()

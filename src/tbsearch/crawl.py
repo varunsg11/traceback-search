@@ -24,10 +24,12 @@ from tqdm import tqdm
 from . import config
 from .github import GitHub
 
+# Crawl order for each repo; --only picks a subset.
 ENDPOINTS = ("issues", "comments", "pulls")
 COMMENT_PAGE_CAP = 300  # observed Nov 11, 2026 on pandas, numpy, scikit-learn and transformers
 
 
+# The _slim_* helpers keep only the fields later steps read, which keeps data/raw/ small.
 def _slim_issue(it: dict) -> dict:
     pr = it.get("pull_request")
     return {
@@ -51,6 +53,7 @@ def _slim_issue(it: dict) -> dict:
 def _slim_comment(c: dict) -> dict:
     return {
         "id": c["id"],
+        # The repo-wide comments endpoint only gives the parent issue's URL; its last part is the number.
         "issue_number": int(c["issue_url"].rstrip("/").rsplit("/", 1)[1]),
         "body": c.get("body") or "",
         "created_at": c.get("created_at"),
@@ -91,6 +94,7 @@ def crawl_comments(gh: GitHub, repo: str, out: Path, state: dict, state_path: Pa
             params = {"sort": "updated", "direction": "asc", "per_page": 100}
             if st["since"]:
                 params["since"] = st["since"]
+            # At the start of a new window, skip comments already written at the end of the previous one.
             boundary = set(st["boundary_ids"]) if st["window_pages"] == 0 else set()
             nxt = None
             for nxt, items in gh.pages(f"/repos/{repo}/issues/comments", params,
@@ -99,10 +103,12 @@ def crawl_comments(gh: GitHub, repo: str, out: Path, state: dict, state_path: Pa
                 for c in items:
                     if c["id"] in boundary:
                         continue
+                    # Remember the ids that share the newest updated_at so far: they form the next window's boundary.
                     if c.get("updated_at") != st["last_updated"]:
                         st["last_updated"], st["boundary_ids"] = c.get("updated_at"), []
                     st["boundary_ids"].append(c["id"])
                     row = _slim_comment(c)
+                    # By default only comments that mention "duplicate" are kept: they are all corpus.py needs.
                     if keep_all or "duplicate" in row["body"].lower():
                         f.write(json.dumps(row, ensure_ascii=False) + "\n")
                         written += 1
@@ -137,9 +143,13 @@ def crawl_repo(
     out.mkdir(parents=True, exist_ok=True)
     state_path = out / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    # Each direction has its own state key, so a --newest-first sample and a full ascending crawl
+    # keep separate cursors.
     direction = "desc" if newest_first else "asc"
     counts = {}
 
+    # endpoint -> (API path, query parameters, slimming function, row filter). The pulls endpoint
+    # cannot filter on "merged", so we list closed PRs and drop the unmerged ones here.
     specs = {
         "issues": (f"/repos/{repo}/issues", {"state": "all", "sort": "created"}, _slim_issue, None),
         "pulls": (f"/repos/{repo}/pulls", {"state": "closed", "sort": "created"}, _slim_pull,
@@ -182,6 +192,7 @@ def main(args) -> None:
     if not token:
         print("No GITHUB_TOKEN found (.env or environment): limited to 60 requests per hour.")
     gh = GitHub(token)
+    # --repo overrides the repo list file.
     repos = args.repo or config.read_repo_list(args.repos)
     endpoints = tuple(args.only.split(",")) if args.only else ENDPOINTS
     for repo in repos:

@@ -43,7 +43,10 @@ CLOSING_DUPLICATE = re.compile(
 )
 HEDGE = re.compile(r"\?|\b(?:might|may|maybe|possibl[ey]|perhaps|probably|not an? dup\w*|isn't|is not"
                    r"|i think|could be|seems)\b", re.I)
+# author_association values of users with write access (the people who can mark duplicates).
 WRITE_ACCESS = {"OWNER", "MEMBER", "COLLABORATOR"}
+# A top-level name must appear in site-packages frames at least this often to count as a known
+# package, which filters out rare names.
 MIN_PACKAGE_COUNT = 3
 # Repos whose import name differs from the repo name (used to seed known packages).
 IMPORT_NAMES = {
@@ -57,11 +60,14 @@ IMPORT_NAMES = {
 
 
 def import_names(repo: str) -> list[str]:
+    # Default guess: the repo name, lowercased, with '-' and '.' replaced by '_'. IMPORT_NAMES lists
+    # the repos where that guess is wrong.
     name = repo.split("/", 1)[1].lower()
     return IMPORT_NAMES.get(name, [name.replace("-", "_").replace(".", "_")])
 
 
 def read_jsonl(path: Path) -> Iterator[dict]:
+    # A missing file yields no rows (for example an endpoint that was not crawled).
     if not path.exists():
         return
     with open(path, encoding="utf-8") as f:
@@ -82,6 +88,8 @@ def write_jsonl(path: Path, rows) -> int:
 
 
 def parse_duplicate(body: str, repo: str) -> str | None:
+    # match(), not search(): GitHub records the mark only when the comment starts with "Duplicate of".
+    # Same-repo references (#N) get the current repo prefixed, so ids are always "owner/repo#N".
     m = DUPLICATE.match(body or "")
     if not m:
         return None
@@ -93,6 +101,7 @@ def parse_duplicate(body: str, repo: str) -> str | None:
 def parse_closing_duplicate(body: str, repo: str) -> str | None:
     """A non-hedged "... duplicate of #N" anywhere in the comment (see CLOSING_DUPLICATE)."""
     m = CLOSING_DUPLICATE.search(body or "")
+    # Look for hedging words in the 80 characters before the mark and just after it.
     if not m or HEDGE.search(body[max(0, m.start() - 80):m.end() + 5]):
         return None
     if m["num"]:
@@ -101,12 +110,14 @@ def parse_closing_duplicate(body: str, repo: str) -> str | None:
 
 
 def raw_repo_dirs(repos: list[str] | None) -> list[Path]:
+    # Without --repo, every crawled folder under data/raw/ is used.
     if repos:
         return [config.RAW / config.repo_dirname(r) for r in repos]
     return sorted(p for p in config.RAW.glob("*__*") if p.is_dir())
 
 
 def build(repos: list[str] | None = None, out: Path = config.PROCESSED) -> dict:
+    # Issue ids are "owner/repo#number" everywhere in the pipeline.
     issues: dict[str, dict] = {}
     comments_by_repo: dict[str, list[dict]] = {}
     for d in raw_repo_dirs(repos):
@@ -149,6 +160,8 @@ def build(repos: list[str] | None = None, out: Path = config.PROCESSED) -> dict:
         stats[row["repo"]]["issues"] += 1
         stats[row["repo"]]["with_traceback"] += iid in segments
     pairs = []
+    # Each mark is either kept or counted under the first drop reason that applies, so stats.json
+    # shows where the labels went.
     for repo, comments in comments_by_repo.items():
         for c in comments:
             if c.get("author_association") not in WRITE_ACCESS:
@@ -171,6 +184,8 @@ def build(repos: list[str] | None = None, out: Path = config.PROCESSED) -> dict:
                 st["dropped_self"] += 1
             elif query not in segments:
                 st["dropped_no_traceback"] += 1
+            # The original must be older than the duplicate: a real user could only have found an issue that
+            # already existed.
             elif issues[target]["created_at"] >= issues[query]["created_at"]:
                 st["dropped_original_newer"] += 1
             else:
@@ -192,6 +207,7 @@ def build(repos: list[str] | None = None, out: Path = config.PROCESSED) -> dict:
         "per_repo": {r: dict(c) for r, c in sorted(stats.items())},
     }
     (out / "stats.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    # index.py saves this list with the index so query tracebacks are normalized the same way.
     (out / "known_packages.json").write_text(json.dumps(sorted(known)), encoding="utf-8")
     return summary
 

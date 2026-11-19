@@ -28,7 +28,9 @@ from .metrics import paired_wilcoxon, per_query, summarize
 from .rank import Searcher
 from .similarity import SimParams
 
+# Every method is compared with keyword BM25 on the raw text.
 BASELINE = "bm25_raw"
+# Tuning grid: 3 x 3 = 9 settings, each a full pass over the dev queries.
 GRID = {"alpha": [0.5, 1.0, 2.0], "w_frames": [0.4, 0.6, 0.8]}
 
 
@@ -36,6 +38,7 @@ def load_queries(processed: Path = config.PROCESSED, labels: str = "all") -> lis
     """labels="strict" keeps only GitHub's exact "Duplicate of #N" marks (see corpus.py)."""
     pairs = [p for p in read_jsonl(processed / "duplicates.jsonl")
              if labels == "all" or p.get("source", "strict") == "strict"]
+    # Group issues by original: an original and all of its duplicates describe the same bug.
     cluster = defaultdict(set)
     for p in pairs:
         cluster[p["original"]].update([p["original"], p["query"]])
@@ -43,6 +46,7 @@ def load_queries(processed: Path = config.PROCESSED, labels: str = "all") -> lis
     for p in pairs:
         q = queries.setdefault(p["query"], {"query": p["query"], "created_at": p["query_created_at"],
                                             "relevant": set(), "originals": set()})
+        # Relevant = the query's cluster minus the query, so other duplicates of the original count too.
         q["relevant"] |= cluster[p["original"]] - {p["query"]}
         q["originals"].add(p["original"])
     return sorted(queries.values(), key=lambda q: q["created_at"])
@@ -51,6 +55,7 @@ def load_queries(processed: Path = config.PROCESSED, labels: str = "all") -> lis
 def query_text(row: dict, mode: str) -> str:
     if mode == "issue":
         return f"{row['title']}\n{row['body']}"
+    # Default mode: only the parsed tracebacks, without the reporter's prose.
     return "\n\n".join(s["raw"] for s in row["segments"])
 
 
@@ -60,8 +65,10 @@ def _run_queries(searcher: Searcher, queries: list[dict], docs: dict, mode: str,
     for q in tqdm(queries, desc=desc, unit="query"):
         row = docs[q["query"]]
         qi = searcher.pos.get(q["query"])
+        # Hide the query issue from the index for this query, or it would simply find itself.
         exclude = {qi} if qi is not None else set()
         text = query_text(row, mode)
+        # Reuse the segments parsed at build time instead of parsing the query text again.
         qsegs = [tbparse.Segment.from_dict(s) for s in row["segments"]]
         tbparse.normalize(qsegs, searcher.known)
         ids, details = searcher.rankings(text, exclude=exclude, ablations=ablations, qsegs=qsegs)
@@ -79,6 +86,8 @@ def tune(searcher: Searcher, dev: list[dict], docs: dict, mode: str) -> tuple[Si
     log = []
     best, best_mrr = searcher.params, -1.0
     for alpha, wf in itertools.product(GRID["alpha"], GRID["w_frames"]):
+        # Only dev queries are used here, so the test split stays untouched. The weight not given to
+        # frames is split equally between exception type and message.
         p = replace(searcher.params, alpha=alpha, w_frames=wf, w_type=(1 - wf) / 2,
                     w_message=(1 - wf) / 2)
         searcher.params = p
@@ -97,6 +106,7 @@ def github_search_ranking(gh, row: dict, pos: dict, k: int, min_interval: float)
     line = f"{seg['exc_type']}: {seg['message']}" if seg["message"] else seg["exc_type"]
     line = line.replace('"', " ")[:120]
     q = f'repo:{row["repo"]} is:issue "{line}"'
+    # Wait before each call to stay under the search API's per-minute limit.
     time.sleep(min_interval)
     resp = gh.get("/search/issues", {"q": q, "per_page": k})
     if resp.status_code != 200:
@@ -105,6 +115,8 @@ def github_search_ranking(gh, row: dict, pos: dict, k: int, min_interval: float)
     return [pos[i] for i in ids if i in pos and i != row["id"]]
 
 
+# Seven features per (query, candidate): the three first-stage scores, tbsim and its three parts.
+# A ranker that did not return the candidate contributes 0.
 def _ltr_features(r: dict, d: int) -> list[float]:
     det = r["details"].get(d, {})
     comp = det.get("tb_components", {})
@@ -120,6 +132,7 @@ def ltr(dev_res: list[dict], test_res: list[dict]) -> None:
     X, y, groups = [], [], []
     for r in dev_res:
         cands = list(r["details"])
+        # A query with no relevant candidate gives LambdaMART nothing to learn from.
         if not any(c in r["relevant"] for c in cands):
             continue
         X += [_ltr_features(r, c) for c in cands]
@@ -149,6 +162,7 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
     queries = [q for q in load_queries(labels=labels) if q["query"] in docs]
     if limit:
         queries = queries[:limit]
+    # Queries are sorted by creation time: the oldest dev_frac become dev, the newest are test.
     n_dev = int(len(queries) * dev_frac)
     dev, test = queries[:n_dev], queries[n_dev:]
     print(f"{len(queries)} queries: {len(dev)} dev / {len(test)} test (time split)")
@@ -174,6 +188,8 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
             r["ids"]["github_search"] = github_search_ranking(gh, docs[r["query"]], searcher.pos, 10,
                                                               interval)
 
+    # Score every method on the test split. p-values come from a paired Wilcoxon test on the
+    # per-query reciprocal ranks against bm25_raw.
     methods = sorted({m for r in test_res for m in r["ids"]})
     per_method = {m: _score(test_res, m) for m in methods}
     base_rr = [x["rr"] for x in per_method.get(BASELINE, [])]
@@ -184,6 +200,7 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
             s["p_vs_bm25_raw"] = paired_wilcoxon([x["rr"] for x in per_method[m]], base_rr)
         metrics[m] = s
 
+    # Outputs: metrics.json (summary), per_query.jsonl (one row per test query), report.md (table).
     out = config.RUNS / (name or time.strftime("eval_%Y%m%d_%H%M%S"))
     out.mkdir(parents=True, exist_ok=True)
     summary = {"index": index, "mode": mode, "labels": labels, "n_dev": len(dev), "n_test": len(test),
@@ -207,6 +224,7 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
 def render_report(summary: dict) -> str:
     lines = [f"Test queries: {summary['n_test']} (dev: {summary['n_dev']}), query mode: {summary['mode']}",
              "", "| Method | MRR | R@1 | R@10 | nDCG@10 | p vs bm25_raw |", "|---|---|---|---|---|---|"]
+    # Rows sorted by MRR, best first.
     for m, s in sorted(summary["metrics"].items(), key=lambda kv: -kv[1].get("MRR", 0)):
         p = s.get("p_vs_bm25_raw")
         p_str = "" if m == BASELINE else ("tied" if p is None else f"{p:.3g}")

@@ -15,6 +15,7 @@ def main(argv: list[str] | None = None) -> None:
     #below the parser
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # Each sub-command maps to one module: the module adds its own options and provides the handler.
     p = sub.add_parser("crawl", help="download issues, comments and merged PRs from GitHub")
     crawl.add_arguments(p)
     p.set_defaults(func=crawl.main)
@@ -51,6 +52,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--port", type=int, default=7860)
     p.set_defaults(func=web.cmd_serve)
 
+    # set_defaults(func=...) stored each handler above, so dispatching is a single call.
     args = parser.parse_args(argv)
     args.func(args)
 

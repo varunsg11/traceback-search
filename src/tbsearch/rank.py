@@ -22,7 +22,9 @@ from .bm25 import BM25, tokenize
 from .fixlink import load_fixes
 from .similarity import FrameIDF, SimParams, traceback_similarity
 
+# k = 60 as in Cormack et al. (2009); a larger k flattens the gap between top ranks.
 RRF_K = 60
+# Each ablation switches off one part of the traceback similarity (see SimParams).
 ABLATIONS = {
     "tbsim_nonorm": {"normalized": False},
     "tbsim_uniform": {"weighting": "uniform"},
@@ -31,6 +33,8 @@ ABLATIONS = {
 
 
 def rrf(rankings: list[list[int]], k: int = RRF_K) -> list[tuple[int, float]]:
+    # score(d) = sum over rankings of 1 / (k + rank of d); a ranking that misses d adds nothing.
+    # Ties are broken by document index so results are deterministic.
     scores: dict[int, float] = {}
     for ranking in rankings:
         for rank, doc in enumerate(ranking, start=1):
@@ -47,6 +51,7 @@ class Hit:
     state: str
     state_reason: str | None
     score: float
+    # components: each ranker's score and the parts of the traceback similarity, to explain the hit.
     components: dict = field(default_factory=dict)
     fix: dict | None = None
 
@@ -62,6 +67,8 @@ class Searcher:
         self.known = frozenset(self.cfg.get("known_packages", []))
         with open(self.dir / "meta.jsonl", encoding="utf-8") as f:
             self.meta = [json.loads(line) for line in f]
+        # Row i of meta, both BM25 indexes, segments and dense is the same issue; pos maps an issue id
+        # back to its row.
         self.pos = {m["id"]: i for i, m in enumerate(self.meta)}
         self.bm25_raw = BM25.load(self.dir / "bm25_raw")
         self.bm25_tb = BM25.load(self.dir / "bm25_tb")
@@ -70,6 +77,7 @@ class Searcher:
         idf = json.loads((self.dir / "idf.json").read_text(encoding="utf-8"))
         self.idf = {"normalized": FrameIDF.from_dict(idf["normalized"]),
                     "raw": FrameIDF.from_dict(idf["raw"])}
+        # The E5 model itself is loaded on the first query (see _dense_scores).
         self.dense = None
         if use_dense and (self.dir / "dense.npy").exists():
             self.dense = np.load(self.dir / "dense.npy").astype(np.float32)
@@ -89,11 +97,14 @@ class Searcher:
             from sentence_transformers import SentenceTransformer
 
             self._model = SentenceTransformer(self._model_name, device=self._device)
+        # E5 expects "query: " before queries and "passage: " before documents (see index.py).
         q = self._model.encode(["query: " + text[:2000]], normalize_embeddings=True,
                                convert_to_numpy=True)[0]
+        # Both sides are L2-normalized, so the dot product is the cosine similarity.
         return self.dense @ q.astype(np.float32)
 
     def _tbsim(self, qsegs, cands, params: SimParams) -> list[tuple[int, float, dict]]:
+        # Only candidates that have a traceback and score above 0 enter the tbsim ranking.
         idf = self.idf["normalized" if params.normalized else "raw"]
         out = []
         for c in cands:
@@ -113,6 +124,7 @@ class Searcher:
         n = self.n_candidates
         qsegs = self.parse_query(text) if qsegs is None else qsegs
         ranked: dict[str, list[tuple[int, float]]] = {}
+        # Step 1: candidates from each first-stage retriever (top n from each).
         ranked["bm25_raw"] = self.bm25_raw.topk(tokenize(text), n, exclude)
         if qsegs:
             ranked["bm25_tb"] = self.bm25_tb.topk(tbparse.tb_tokens(qsegs), n, exclude)
@@ -122,12 +134,14 @@ class Searcher:
                 s[list(exclude)] = -np.inf
             top = np.argsort(-s)[:n]
             ranked["dense"] = [(int(i), float(s[i])) for i in top]
+        # The candidate pool is the union of the first-stage results.
         cands = sorted({d for r in ranked.values() for d, _ in r})
         details: dict[int, dict] = {d: {} for d in cands}
         for name, r in ranked.items():
             for d, sc in r:
                 details[d][name] = sc
         if qsegs:
+            # Step 2: rescore the pool by traceback similarity (only when the query has a traceback).
             tb = self._tbsim(qsegs, cands, self.params)
             ranked["tbsim"] = [(d, sc) for d, sc, _ in tb]
             for d, sc, comp in tb:
@@ -137,6 +151,7 @@ class Searcher:
                 for name, change in ABLATIONS.items():
                     ranked[name] = [(d, sc) for d, sc, _ in self._tbsim(qsegs, cands,
                                                                        replace(self.params, **change))]
+        # Step 3: fuse the first-stage rankings and tbsim with reciprocal rank fusion.
         ids = {name: [d for d, _ in r] for name, r in ranked.items()}
         base = [ids[m] for m in ("bm25_raw", "bm25_tb", "dense") if m in ids]
         ids["rrf"] = [d for d, _ in rrf(base + ([ids["tbsim"]] if "tbsim" in ids else []))]
@@ -149,6 +164,7 @@ class Searcher:
     def search(self, text: str, k: int = 10) -> tuple[list[Hit], list[tbparse.Segment]]:
         qsegs = self.parse_query(text)
         ids, details = self.rankings(text, qsegs=qsegs)
+        # The same fusion as ids["rrf"], kept with scores and cut to k for display.
         fused = rrf([ids[m] for m in ("bm25_raw", "bm25_tb", "dense", "tbsim") if m in ids])[:k]
         hits = []
         for rank, (d, score) in enumerate(fused, start=1):
@@ -161,6 +177,7 @@ class Searcher:
 NO_FIX = "fix unknown (no linked pull request)"
 
 
+# One-line fix status for the terminal output.
 def fix_summary(fix: dict) -> str:
     if fix.get("fixed_in"):
         return f"fixed in {fix['fixed_in']}"
@@ -171,6 +188,7 @@ def fix_summary(fix: dict) -> str:
 
 def format_hits(hits: list[Hit], qsegs: list[tbparse.Segment]) -> str:
     lines = []
+    # First show how the query was read: the last segment's exception and the three frames nearest it.
     if qsegs:
         last = qsegs[-1]
         frames = [f.key for f in last.matched_frames()][-3:]

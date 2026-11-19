@@ -18,15 +18,18 @@ from pathlib import Path
 import numpy as np
 from scipy import sparse
 
+# Common English words that carry no signal for matching bug reports.
 STOPWORDS = frozenset(
     "a an and are as at be been but by can could did do does for from had has have he her his i if "
     "in into is it its me my no not of on or our she so than that the their them then there these "
     "they this to too was we were what when where which while who why will with would you your "
     "also just get got use using used am any some all only very".split()
 )
+# Identifier-like words of at least two characters, or numbers of any length.
 TOKEN = re.compile(r"[a-z_][a-z0-9_]+|\d+")
 
 
+# Lowercase, cut very long bodies at max_chars, split into tokens and drop stopwords.
 def tokenize(text: str, max_chars: int = 20000) -> list[str]:
     return [t for t in TOKEN.findall(text[:max_chars].lower()) if t not in STOPWORDS]
 
@@ -39,6 +42,7 @@ class BM25:
         self.n_docs = 0
 
     def fit(self, docs: list[list[str]]) -> "BM25":
+        # Collect (document, term, term frequency) triples, then build the sparse matrix in one go.
         rows, cols, tfs = [], [], []
         dls = np.zeros(len(docs), dtype=np.float32)
         for d, toks in enumerate(docs):
@@ -53,26 +57,34 @@ class BM25:
         rows = np.asarray(rows, dtype=np.int32)
         cols = np.asarray(cols, dtype=np.int32)
         tf = np.asarray(tfs, dtype=np.float32)
+        # Average length over non-empty documents only.
         nonempty = dls[dls > 0]
         avgdl = float(nonempty.mean()) if len(nonempty) else 1.0
+        # Each triple is one distinct (document, term) pair, so counting columns gives document frequency.
         df = np.bincount(cols, minlength=len(self.vocab)).astype(np.float32)
         idf = np.log1p((self.n_docs - df + 0.5) / (df + 0.5))
+        # Length normalization and the final weight, computed for every non-zero entry at once.
         norm = self.k1 * (1 - self.b + self.b * dls[rows] / avgdl)
         w = idf[cols] * tf * (self.k1 + 1) / (tf + norm)
+        # Column-major (CSC) storage makes pulling out the query's term columns fast.
         self.W = sparse.csc_matrix((w, (rows, cols)), shape=(self.n_docs, len(self.vocab)),
                                    dtype=np.float32)
         return self
 
     def scores(self, query: list[str]) -> np.ndarray:
+        # A set, so a term repeated in the query counts once; unknown terms are ignored.
         ids = sorted({self.vocab[t] for t in query if t in self.vocab})
         if not ids or self.W is None:
             return np.zeros(self.n_docs, dtype=np.float32)
+        # A document's score is the sum of its precomputed weights for the query terms.
         return np.asarray(self.W[:, ids].sum(axis=1)).ravel()
 
     def topk(self, query: list[str], k: int, exclude: set[int] | None = None) -> list[tuple[int, float]]:
         s = self.scores(query)
+        # Excluded documents (the query issue itself during evaluation) get score 0.
         if exclude:
             s[list(exclude)] = 0.0
+        # Only documents sharing at least one term are returned; the stable sort keeps ties in index order.
         nz = np.flatnonzero(s > 0)
         if len(nz) == 0:
             return []
@@ -80,6 +92,7 @@ class BM25:
         return [(int(i), float(s[i])) for i in top]
 
     def save(self, path: Path) -> None:
+        # k1 and b are stored with the vocabulary so load() rebuilds the same model.
         path.mkdir(parents=True, exist_ok=True)
         sparse.save_npz(path / "W.npz", self.W)
         (path / "vocab.json").write_text(json.dumps({"k1": self.k1, "b": self.b, "vocab": self.vocab}),

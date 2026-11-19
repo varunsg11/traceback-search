@@ -22,32 +22,51 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 # --- line patterns -----------------------------------------------------------------------
+# PY_HEADER: the line CPython prints before the frames. IPY_HEADER: IPython's version, which also
+# names the exception, e.g. "KeyError    Traceback (most recent call last)".
 PY_HEADER = re.compile(r"Traceback \(most recent call last\):")
 IPY_HEADER = re.compile(r"^\s*(?P<type>[A-Za-z_][\w.]*)\s{2,}Traceback \(most recent call last\)\s*$")
+# PY_FILE: a CPython frame line, File "path", line N, in func.
 PY_FILE = re.compile(r'^(?P<indent>\s*)File "(?P<path>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>.+?))?\s*$')
+# IPython 8+ frame lines ("File path:N, in func", "Cell In[3], line 2"), older IPython frames
+# ("path in func(args)") and the numbered source lines IPython prints around them.
 IPY_FILE_NEW = re.compile(r"^File\s+(?P<path>.+?):(?P<line>\d+)(?:,\s+in\s+(?P<func>.+?))?\s*$")
 IPY_CELL = re.compile(r"^(?:Cell|Input)\s+In\s*\[\s*\d*\s*\](?:,\s*line\s+\d+)?(?:,\s*in\s+(?P<func>.+?))?\s*$")
 IPY_FILE_OLD = re.compile(r"^(?P<path><[^>]+>|\S.*?\.(?:py|pyx|pxd|so|pyd))\s+in\s+(?P<func>[^\s(]+)")
 IPY_CODE = re.compile(r"^(?:-*>\s*)?\d+\s|^-+>")
+# Lines the parsers skip: dashed separators, the ^^^/~~~ underlines of Python 3.11+, and
+# "[Previous line repeated N more times]" markers.
 SEPARATOR = re.compile(r"^-{10,}$")
 CARET = re.compile(r"^[\s^~]+$")
 REPEAT = re.compile(r"^\[Previous line repeated \d+ more times?\]$|^\.\.\.\s*<\d+ lines?>\s*\.\.\.$")
+# The two sentences Python prints between chained tracebacks.
 CHAIN = {
     "During handling of the above exception, another exception occurred:": "context",
     "The above exception was the direct cause of the following exception:": "cause",
 }
+# The final "ExceptionType: message" line; dotted names such as pandas.errors.ParserError are allowed.
 EXC_LINE = re.compile(r"^(?P<type>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?::\s*(?P<msg>.*))?$")
+# Terminal colour codes (also when the escape byte was lost on paste, as in "[0;31m") and
+# Markdown quote markers ("> ") from replies that quote a traceback.
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|(?<![\w\[])\[(?:\d{1,3};)*\d{1,3}m")
 QUOTE_PREFIX = re.compile(r"^\s*(?:>\s?)+")
 
 # --- path normalization ----------------------------------------------------------------
+# Anything under site-packages/ or dist-packages/ is library code; the rest of the path is the module.
 SITE = re.compile(r"(?:site|dist)-packages/(.+)$")
+# The standard library on POSIX (.../lib/python3.11/...) and on Windows (C:/.../Lib/...).
 STDLIB = re.compile(r"/lib(?:64)?/(?:python|pypy)\d*(?:\.\d+)?t?/(?!site-packages/)(.+)$", re.I)
 WIN_STDLIB = re.compile(r"^[A-Za-z]:/.*?/Lib/(?!site-packages/)(.+)$", re.I)
+# <frozen importlib._bootstrap> and similar are stdlib; other <...> names (<stdin>, <string>) are
+# user code.
 FROZEN = re.compile(r"^<frozen ([\w.]+)>$")
 PSEUDO_FILE = re.compile(r"^<[^/]*>$")
+# File extensions to strip, including compiled extension modules such as
+# _libs/hashtable.cpython-311-x86_64-linux-gnu.so.
 EXT = re.compile(r"\.(?:py|pyx|pxd|pyi|pyd|so)$|\.cpython-[^/]*\.(?:so|pyd)$|\.cp\d+-[^/]*\.pyd$")
 
+# Message normalization: memory addresses, file paths and numbers differ between two reports of
+# the same bug, so they are removed before messages are compared. WORD picks the words left over.
 ADDR = re.compile(r"0x[0-9a-fA-F]+")
 MSG_PATH = re.compile(r"(?:[A-Za-z]:)?(?:[/\\][\w.\-~]+){2,}")
 NUM = re.compile(r"\b\d+(?:\.\d+)*\b")
@@ -64,6 +83,8 @@ class Frame:
 
     @property
     def func_short(self) -> str:
+        # Drops old IPython argument lists ("f(x=1)" -> "f") and class prefixes
+        # ("DataFrame.__getitem__" -> "__getitem__"); names like "<module>" are kept as they are.
         f = self.func.split("(", 1)[0].strip()
         return f.rsplit(".", 1)[-1] if f and not f.startswith("<") else f
 
@@ -85,6 +106,7 @@ class Segment:
     frames: list[Frame] = field(default_factory=list)
     style: str = "python"  # python | ipython
     chained: str | None = None  # None | context | cause
+    # raw is the original traceback text; it becomes the query in the evaluation and the demo examples.
     raw: str = ""
 
     @property
@@ -113,6 +135,7 @@ class Segment:
 
 # --- extraction ----------------------------------------------------------------------------
 def clean_lines(text: str) -> list[str]:
+    # Unify line endings and decode HTML entities (&quot;, &gt; ...) that appear in issue bodies.
     text = html.unescape(text.replace("\r\n", "\n").replace("\r", "\n"))
     out = []
     for line in text.split("\n"):
@@ -122,6 +145,7 @@ def clean_lines(text: str) -> list[str]:
     return out
 
 
+# Cheap check before running the full parser.
 def has_traceback(text: str) -> bool:
     return "Traceback (most recent call last)" in text
 
@@ -133,8 +157,11 @@ def _exception(s: str) -> tuple[str, str] | None:
         return None
     typ = m["type"]
     last = typ.rsplit(".", 1)[-1]
+    # Exception classes start with a capital letter. A lowercase dotted name followed by a message
+    # ("socket.timeout: timed out") is accepted too.
     if not (last[:1].isupper() or ("." in typ and m["msg"] is not None)):
         return None
+    # First words of other traceback lines, which would otherwise look like exception names.
     if typ in ("File", "Traceback", "Cell", "Input", "During", "The"):
         return None
     return typ, (m["msg"] or "").strip()
@@ -144,6 +171,7 @@ def _read_message_tail(lines: list[str], j: int, msg: str) -> tuple[str, int]:
     """Exception messages can continue on following lines until a blank line."""
     extra = []
     k = j + 1
+    # At most 3 continuation lines; stop at anything that starts a new block.
     while k < len(lines) and len(extra) < 3:
         s = lines[k].strip()
         if (not s or s in CHAIN or PY_HEADER.search(s) or IPY_HEADER.match(lines[k])
@@ -156,6 +184,10 @@ def _read_message_tail(lines: list[str], j: int, msg: str) -> tuple[str, int]:
     return msg, k
 
 
+# Reads a CPython traceback starting at the header on line i. `last` is the kind of the previous
+# line (header, file, code or blank) and `unknown` counts lines we could not classify; too many
+# in a row end the block (for example prose after a truncated traceback). Returns the segment
+# (or None) and the index of the first line after it.
 def _parse_python(lines: list[str], i: int) -> tuple[Segment | None, int]:
     frames: list[Frame] = []
     exc = None
@@ -185,10 +217,12 @@ def _parse_python(lines: list[str], i: int) -> tuple[Segment | None, int]:
             break
         indent = len(line) - len(line.lstrip())
         parsed = _exception(s)
+        # The line under a File line is the source excerpt, even when it looks like "Name: ...".
         if last == "file" and (indent > file_indent or parsed is None):
             last = "code"
             j += 1
             continue
+        # An exception line ends the traceback; the message may continue on the next lines.
         if parsed and (frames or last == "header"):
             msg, j = _read_message_tail(lines, j, parsed[1])
             exc = parsed[0], msg
@@ -207,6 +241,9 @@ def _parse_python(lines: list[str], i: int) -> tuple[Segment | None, int]:
     return seg, max(j, i + 1)
 
 
+# Reads an IPython/Jupyter traceback. Frames are "Cell In[n]", "File path:N" or "path in func"
+# lines, with numbered source lines in between. The header already names the exception type,
+# which is used if the final exception line is missing.
 def _parse_ipython(lines: list[str], i: int, header_type: str) -> tuple[Segment | None, int]:
     frames: list[Frame] = []
     exc = None
@@ -238,6 +275,7 @@ def _parse_ipython(lines: list[str], i: int, header_type: str) -> tuple[Segment 
             j, unknown = j + 1, 0
             continue
         parsed = _exception(s)
+        # The exception line starts at column 0; indented lines are source code.
         if parsed and lines[j][:1] not in (" ", "\t"):
             msg, j = _read_message_tail(lines, j, parsed[1])
             exc = parsed[0], msg
@@ -259,6 +297,8 @@ def extract(text: str) -> list[Segment]:
         return []
     lines = clean_lines(text)
     segments: list[Segment] = []
+    # pending_chain remembers a "During handling ..." / "The above exception ..." sentence until the
+    # next traceback header, whose segment it then marks as chained.
     pending_chain: str | None = None
     i = 0
     while i < len(lines):
@@ -274,6 +314,7 @@ def extract(text: str) -> list[Segment]:
         elif PY_HEADER.search(line):
             seg, i = _parse_python(lines, i)
         else:
+            # Other text breaks the chain, except dashed separator lines.
             if s:
                 pending_chain = None if not s.startswith("-") else pending_chain
             i += 1
@@ -285,6 +326,7 @@ def extract(text: str) -> list[Segment]:
     return _dedupe(segments)
 
 
+# Drops exact repeats (same exception, message and frames) of a traceback within one text.
 def _dedupe(segments: list[Segment]) -> list[Segment]:
     seen, out = set(), []
     for seg in segments:
@@ -297,6 +339,7 @@ def _dedupe(segments: list[Segment]) -> list[Segment]:
 
 # --- normalization ------------------------------------------------------------------------
 def _path_to_module(rel: str) -> str:
+    # "pandas/core/frame.py" -> "pandas.core.frame"; a package's __init__.py maps to the package.
     rel = EXT.sub("", rel)
     parts = [p for p in rel.split("/") if p and p != "."]
     for k in range(len(parts) - 1, -1, -1):  # drop egg / wheel folders: x-1.0-py3.9.egg/pkg/...
@@ -310,6 +353,7 @@ def _path_to_module(rel: str) -> str:
 
 def module_from_path(path: str, known_packages: frozenset[str] = frozenset()) -> tuple[str, str]:
     """Map a printed frame path to (module, kind)."""
+    # Turn Windows separators, including doubled backslashes from escaped strings, into "/".
     p = path.replace("\\\\", "/").replace("\\", "/").strip()
     m = FROZEN.match(p)
     if m:
@@ -328,9 +372,11 @@ def module_from_path(path: str, known_packages: frozenset[str] = frozenset()) ->
     for k in range(len(parts) - 2, -1, -1):
         if parts[k] in known_packages:
             return _path_to_module("/".join(parts[k:])), "lib"
+    # Anything else is the reporter's own code; only the file name is kept.
     return _path_to_module(parts[-1]), "user"
 
 
+# Fills in module and kind for every frame, in place.
 def normalize(segments: list[Segment], known_packages: frozenset[str] = frozenset()) -> None:
     for seg in segments:
         for f in seg.frames:
@@ -350,6 +396,9 @@ def top_level_packages(segments: list[Segment]) -> Counter:
     return c
 
 
+# Words of an exception message. With normalize_values, addresses, paths and numbers are removed
+# first, so "index 5 is out of bounds" and "index 12 is out of bounds" give the same words.
+# One-letter words are dropped.
 def message_tokens(message: str, normalize_values: bool = True) -> list[str]:
     s = message
     if normalize_values:
@@ -364,12 +413,15 @@ def tb_tokens(segments: list[Segment], normalized: bool = True) -> list[str]:
     """Bag of tokens for traceback-aware BM25: exception types, message words, frames."""
     toks: list[str] = []
     for seg in segments:
+        # Prefixes keep the token kinds apart: t: exception type, f: module:function frame, m: module.
+        # Message words have no prefix.
         if seg.exc_type:
             toks.append("t:" + seg.exc_short.lower())
             if "." in seg.exc_type:
                 toks.append("t:" + seg.exc_type.lower())
         toks.extend(message_tokens(seg.message, normalize_values=normalized))
         for f in seg.frames:
+            # User-code frames are skipped: they differ between reporters and say little about the bug.
             if normalized:
                 if f.kind in ("lib", "stdlib") and f.module:
                     toks.append("f:" + f.key.lower())

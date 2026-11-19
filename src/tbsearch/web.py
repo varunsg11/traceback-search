@@ -23,9 +23,11 @@ from .similarity import frame_keys, segment_similarity
 STATIC = Path(__file__).parent / "static"
 # Order shown in the page; "rrf" is the fused ranking, "bm25_raw" the keyword baseline.
 METHODS = ["bm25_raw", "bm25_tb", "dense", "tbsim", "rrf"]
+# Longest query text accepted; longer pastes are cut.
 MAX_TEXT = 200_000
 
 
+# JSON view of a parsed segment for the page (message cut at 400 characters).
 def _segment_view(seg: tbparse.Segment) -> dict:
     return {"exc_type": seg.exc_type, "message": seg.message[:400], "chained": seg.chained,
             "frames": [{"module": f.module, "func": f.func_short, "kind": f.kind, "key": f.key,
@@ -44,6 +46,8 @@ def _best_match(searcher: Searcher, qsegs: list[tbparse.Segment], doc: int) -> d
     if best is None:
         return None
     q, d = best
+    # Mark the candidate's library and stdlib frames that also appear in the query; the page
+    # highlights them.
     shared = set(frame_keys(q, True))
     view = _segment_view(d)
     for f in view["frames"]:
@@ -66,6 +70,7 @@ def search_payload(searcher: Searcher, text: str, k: int = 10, exclude_id: str |
     exclude_id hides one issue from the results. The page sends it when the query is an example
     taken from that issue, the same way the evaluation removes the query issue from the index.
     """
+    # Clamp k to 1..50.
     k = max(1, min(int(k), 50))
     text = text[:MAX_TEXT]
     t0 = time.perf_counter()
@@ -75,8 +80,11 @@ def search_payload(searcher: Searcher, text: str, k: int = 10, exclude_id: str |
     ms = (time.perf_counter() - t0) * 1000
 
     methods = {m: ids[m][:k] for m in METHODS if m in ids}
+    # Rank of each document in each full ranking (not only the top k), so the page can show where a
+    # hit sits in the other rankers.
     ranks = {m: {d: r for r, d in enumerate(ids[m], start=1)} for m in methods}
     known = (relevance or {}).get(exclude_id or "", set())
+    # One entry per issue that appears in any ranker's top k.
     hits = {}
     for d in sorted({d for top in methods.values() for d in top}):
         meta, det = searcher.meta[d], details.get(d, {})
@@ -112,6 +120,8 @@ def demo_order(index: str) -> list[str]:
     if not path or not path.exists():
         return []
     rows = list(read_jsonl(path))
+    # Largest gain of fused over BM25 first; keep only queries where fused ranks a relevant issue in
+    # the top 3 (reciprocal rank >= 1/3).
     rows.sort(key=lambda r: (-(r["rrf"]["rr"] - r["bm25_raw"]["rr"]), -r["rrf"]["rr"]))
     return [r["query"] for r in rows if r["rrf"]["rr"] >= 1 / 3]
 
@@ -126,10 +136,12 @@ def examples_payload(searcher: Searcher, relevance: dict[str, set[str]] | None =
     order = sorted(range(len(searcher.meta)),
                    key=lambda d: (rank.get(searcher.meta[d]["id"], len(rank)),
                                   searcher.meta[d]["id"] not in relevance, d))
+    # At most one example per exception type and, until every repo has one, per repo.
     n_repos = len({m["repo"] for m in searcher.meta})
     picked, seen_types, seen_repos = [], set(), set()
     for d in order:
         segs = searcher.segments[d]
+        # Skip issues whose last traceback lacks raw text, library frames or an exception line.
         if not segs or not segs[-1].raw or not segs[-1].matched_frames() or not segs[-1].exc_type:
             continue
         last, repo = segs[-1], searcher.meta[d]["repo"]
@@ -149,6 +161,7 @@ def examples_payload(searcher: Searcher, relevance: dict[str, set[str]] | None =
 def _latest_eval(index: str) -> dict | None:
     """The newest runs/<name>/metrics.json computed on this index with all duplicate labels
     (runs made with --labels strict are a robustness check, not the headline table)."""
+    # Newest run first, by file modification time.
     runs = sorted(config.RUNS.glob("*/metrics.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for path in runs:
         summary = json.loads(path.read_text(encoding="utf-8"))
@@ -163,6 +176,7 @@ def _latest_eval(index: str) -> dict | None:
 def info_payload(searcher: Searcher, index: str) -> dict:
     stats_path = Path(searcher.cfg.get("processed", config.PROCESSED)) / "stats.json"
     stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else None
+    # Count fix links by status for the corpus panel.
     fixes = {"released": 0, "unreleased": 0, "unknown": 0}
     for f in searcher.fixes.values():
         fixes[f["status"]] = fixes.get(f["status"], 0) + 1
@@ -187,6 +201,7 @@ def create_app(index: str = "default", use_dense: bool = True):
         searcher.params = SimParams(**ev["params"])
     if searcher.dense is not None:
         searcher._dense_scores("warm up")  # load E5 now, so the first query is not slow
+    # Loaded once at startup; every request reuses the same searcher and data.
     relevance = load_relevance()
     preferred = demo_order(index)
 
@@ -207,6 +222,7 @@ def create_app(index: str = "default", use_dense: bool = True):
     @app.post("/api/search")
     def search(q: dict = Body(...)):  # sync handler: FastAPI runs it in a worker thread
         text, k, exclude_id = q.get("text"), q.get("k", 10), q.get("exclude_id")
+        # Validated by hand, because the body arrives as a plain dict.
         if not isinstance(text, str) or not isinstance(k, int) or not isinstance(exclude_id, (str, type(None))):
             raise HTTPException(422, "expected {text: str, k: int, exclude_id: str | null}")
         return search_payload(searcher, text, k, exclude_id, relevance)
