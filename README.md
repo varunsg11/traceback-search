@@ -52,7 +52,7 @@ py -3.12 -m venv .venv                     # or: python3.12 -m venv .venv
 .venv/Scripts/python -m pip install -r requirements.txt     # Linux / HPRC: .venv/bin/python
 .venv/Scripts/python -m pip install -e . --no-deps
 cp .env.example .env    # paste a GitHub token into .env (never commit it)
-.venv/Scripts/python -m pytest              # 25 tests, about 5 s
+.venv/Scripts/python -m pytest              # 26 tests, about 5 s
 ```
 Commands below are written as `tbsearch ...`. On Windows without activating the venv, use
 `.venv/Scripts/python -m tbsearch ...`.

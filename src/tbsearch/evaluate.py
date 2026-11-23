@@ -127,9 +127,26 @@ def _ltr_features(r: dict, d: int) -> list[float]:
             comp.get("message", 0.0)]
 
 
+def load_lightgbm():
+    """The lightgbm module, or None when it is missing or cannot load.
+
+    On macOS, `import lightgbm` raises OSError (not ImportError) when the OpenMP runtime
+    libomp is not installed (fix: `brew install libomp`).
+    """
+    try:
+        import lightgbm
+    except (ImportError, OSError) as e:
+        print(f"LTR skipped: lightgbm cannot be loaded ({type(e).__name__}: {str(e).splitlines()[0]})")
+        return None
+    return lightgbm
+
+
 def ltr(dev_res: list[dict], test_res: list[dict]) -> None:
     """Train LambdaMART (LightGBM lambdarank) on dev candidates and add an 'ltr' ranking to test."""
-    import lightgbm as lgb
+    lgb = load_lightgbm()
+    # Without LightGBM the run goes on with every other method; the report just has no ltr row.
+    if lgb is None:
+        return
 
     X, y, groups = [], [], []
     for r in dev_res:

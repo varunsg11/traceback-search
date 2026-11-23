@@ -64,7 +64,9 @@ def test_pipeline(tmp_path, monkeypatch):
     result = evaluate.run("t", dev_frac=0.25, no_tune=False, use_ltr=True, use_dense=False, name="t")
     assert result["metrics"]["tbsim"]["R@10"] == 1.0
     assert result["metrics"]["rrf"]["MRR"] > 0.5
-    assert {"ltr", "tbsim_nonorm", "tbsim_uniform", "tbsim_set", "rrf_no_tbsim"} <= set(result["metrics"])
+    assert {"tbsim_nonorm", "tbsim_uniform", "tbsim_set", "rrf_no_tbsim"} <= set(result["metrics"])
+    # LTR needs LightGBM, which cannot load on macOS without libomp; then the run skips it.
+    assert ("ltr" in result["metrics"]) == (evaluate.load_lightgbm() is not None)
     assert len(result["tuning"]) == 9
     assert (tmp_path / "runs" / "t" / "report.md").exists()
 
@@ -72,3 +74,23 @@ def test_pipeline(tmp_path, monkeypatch):
     hits, qsegs = s.search(_tb(*bugs[0]), k=3)
     assert qsegs and hits[0].title.startswith("bug 0")
     assert any(h.fix for h in hits)
+
+
+def test_ltr_skips_when_lightgbm_cannot_load(monkeypatch):
+    # Simulates macOS without libomp, where `import lightgbm` raises OSError.
+    import builtins
+
+    from tbsearch import evaluate
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "lightgbm":
+            raise OSError("dlopen(lib_lightgbm.dylib): Library not loaded: @rpath/libomp.dylib")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert evaluate.load_lightgbm() is None
+    res = [{"details": {0: {}, 1: {}}, "relevant": {0}, "ids": {}}]
+    evaluate.ltr(res, res)  # must not raise
+    assert "ltr" not in res[0]["ids"]
