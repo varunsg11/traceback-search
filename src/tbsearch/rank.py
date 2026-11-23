@@ -44,6 +44,8 @@ def rrf(rankings: list[list[int]], k: int = RRF_K) -> list[tuple[int, float]]:
 
 @dataclass
 class Hit:
+    """One search result as shown to the user (rank is 1-based; score is the fused RRF score)."""
+
     rank: int
     id: str
     title: str
@@ -57,6 +59,8 @@ class Hit:
 
 
 class Searcher:
+    """Loads one index from indexes/<name>/ and answers traceback queries against it."""
+
     def __init__(self, name: str = "default", use_dense: bool = True, n_candidates: int = 100,
                  params: SimParams | None = None, device: str | None = None):
         self.dir = config.INDEXES / name
@@ -162,6 +166,7 @@ class Searcher:
         return ids, details
 
     def search(self, text: str, k: int = 10) -> tuple[list[Hit], list[tbparse.Segment]]:
+        """Fused top-k hits for a pasted query, plus the parsed query segments (for display)."""
         qsegs = self.parse_query(text)
         ids, details = self.rankings(text, qsegs=qsegs)
         # The same fusion as ids["rrf"], kept with scores and cut to k for display.

@@ -52,6 +52,7 @@ def load_queries(processed: Path = config.PROCESSED, labels: str = "all") -> lis
     return sorted(queries.values(), key=lambda q: q["created_at"])
 
 
+# What gets sent to the searcher for one query issue, depending on --mode.
 def query_text(row: dict, mode: str) -> str:
     if mode == "issue":
         return f"{row['title']}\n{row['body']}"
@@ -77,6 +78,7 @@ def _run_queries(searcher: Searcher, queries: list[dict], docs: dict, mode: str,
     return out
 
 
+# Per-query metrics for one method; a method that returned nothing for a query scores 0 there.
 def _score(results: list[dict], method: str) -> list[dict]:
     return [per_query(r["ids"].get(method, []), r["relevant"]) for r in results]
 
@@ -157,6 +159,7 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
         limit: int | None = None, no_tune: bool = False, use_ltr: bool = False,
         github: bool = False, use_dense: bool = True, name: str | None = None,
         labels: str = "all") -> dict:
+    """Run the full evaluation (tune on dev, score on test) and write it to runs/<name>/."""
     searcher = Searcher(index, use_dense=use_dense)
     docs = {r["id"]: r for r in read_jsonl(config.PROCESSED / "issues.jsonl")}
     queries = [q for q in load_queries(labels=labels) if q["query"] in docs]
@@ -238,14 +241,16 @@ def main(args) -> None:
 
 
 def add_arguments(p) -> None:
-    p.add_argument("--index", default="default")
-    p.add_argument("--mode", choices=["traceback", "issue"], default="traceback")
-    p.add_argument("--dev-frac", type=float, default=0.3)
+    p.add_argument("--index", default="default", help="index folder name under indexes/")
+    p.add_argument("--mode", choices=["traceback", "issue"], default="traceback",
+                   help="traceback: query with the parsed traceback only; issue: title + body")
+    p.add_argument("--dev-frac", type=float, default=0.3,
+                   help="share of the oldest queries used as the dev split")
     p.add_argument("--limit", type=int, default=None, help="use only the first N queries (by time)")
-    p.add_argument("--no-tune", action="store_true")
+    p.add_argument("--no-tune", action="store_true", help="keep the default similarity weights")
     p.add_argument("--ltr", action="store_true", help="train LambdaMART on dev, evaluate on test")
     p.add_argument("--github", action="store_true", help="add the GitHub issue-search baseline (slow)")
-    p.add_argument("--no-dense", action="store_true")
+    p.add_argument("--no-dense", action="store_true", help="ignore dense embeddings")
     p.add_argument("--name", default=None, help="run folder name under runs/")
     p.add_argument("--labels", choices=["all", "strict"], default="all",
                    help='strict: only exact "Duplicate of #N" marks, without closing comments')

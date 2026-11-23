@@ -30,6 +30,7 @@ PASSAGE_CHARS = 2000
 DENSE_CHUNK = 2048  # documents per saved chunk of embeddings (about 5 minutes on a laptop CPU)
 
 
+# The text E5 embeds for one issue. Search uses the same 2,000-character cut on the query side.
 def passage_text(row: dict) -> str:
     return f"{row['title']}\n{row['body']}"[:PASSAGE_CHARS]
 
@@ -74,6 +75,7 @@ def encode_resumable(out: Path, model_name: str, ids: list[str], texts: list[str
 
 def build_index(name: str = "default", processed: Path = config.PROCESSED,
                 dense_model: str | None = None, batch_size: int = 32, device: str | None = None) -> Path:
+    """Build every index under indexes/<name>/ (see the module docstring) and return that folder."""
     out = config.INDEXES / name
     out.mkdir(parents=True, exist_ok=True)
     rows = list(read_jsonl(processed / "issues.jsonl"))
@@ -134,5 +136,5 @@ def add_arguments(p) -> None:
     p.add_argument("--dense-model", default=config.DEFAULT_DENSE_MODEL,
                    help="sentence-transformers model (e.g. intfloat/e5-small-v2 on a laptop)")
     p.add_argument("--no-dense", action="store_true", help="skip dense embeddings")
-    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--batch-size", type=int, default=32, help="E5 encoding batch size")
     p.add_argument("--device", default=None, help="cpu / cuda (default: auto)")

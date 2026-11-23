@@ -25,6 +25,7 @@ def cmd_search(args) -> None:
 
 
 def cmd_run(args) -> None:
+    """`tbsearch run -- <command>`: run the command and, if it crashes with a traceback, search for it."""
     # argparse.REMAINDER keeps the "--" separator; drop it.
     command = args.command[1:] if args.command and args.command[0] == "--" else list(args.command)
     if not command:
@@ -56,6 +57,6 @@ def cmd_run(args) -> None:
 
 # Options shared by search, run and serve: index name, number of results, and whether to use E5.
 def add_common(p) -> None:
-    p.add_argument("--index", default="default")
-    p.add_argument("-k", type=int, default=10)
+    p.add_argument("--index", default="default", help="index folder name under indexes/")
+    p.add_argument("-k", type=int, default=10, help="number of results to show")
     p.add_argument("--no-dense", action="store_true", help="ignore dense embeddings")

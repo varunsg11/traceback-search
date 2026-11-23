@@ -12,7 +12,7 @@ from . import app, corpus, crawl, evaluate, fixlink, index, web
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="tbsearch", description=__doc__)
-    #below the parser
+    # One sub-parser per pipeline step; required=True makes a bare `tbsearch` print usage and exit.
     sub = parser.add_subparsers(dest="command", required=True)
 
     # Each sub-command maps to one module: the module adds its own options and provides the handler.
@@ -48,8 +48,9 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("serve", help="web page for the demo (FastAPI)")
     app.add_common(p)
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=7860)
+    p.add_argument("--host", default="127.0.0.1",
+                   help="address to bind (default: localhost only; 0.0.0.0 exposes it on the network)")
+    p.add_argument("--port", type=int, default=7860, help="port for the demo page")
     p.set_defaults(func=web.cmd_serve)
 
     # set_defaults(func=...) stored each handler above, so dispatching is a single call.

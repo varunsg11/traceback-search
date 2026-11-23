@@ -33,6 +33,7 @@ def load_token() -> str | None:
 
 
 def read_repo_list(path: str | Path | None = None) -> list[str]:
+    """owner/repo names from a list file (default configs/repos.txt), one per line."""
     path = Path(path) if path else CONFIGS / "repos.txt"
     repos = []
     for line in path.read_text(encoding="utf-8").splitlines():
