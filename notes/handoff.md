@@ -1,4 +1,9 @@
-# Handoff: where things stand (updated Nov 11, 2026)
+# Handoff: where things stand (updated Nov 28, 2026)
+
+**Nov 28:** see the Nov 28 entry in CLAUDE.md "Status and next step" for the current state (leak-free
+evaluation, backport-aware fix linking, slides). Everything below the line is the Nov 11 state.
+
+---
 
 Start a new chat with: *"Read CLAUDE.md and notes/handoff.md, then continue from 'Next steps'."*
 

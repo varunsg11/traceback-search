@@ -9,7 +9,7 @@ Shri Harish Saravanan (shriharish)
 Paste the traceback your program printed. The tool returns GitHub issues from popular Python libraries that report
 the same failure, ranked by how closely their tracebacks match. For each hit it shows the pull request that fixed the
 bug and the first release that contains the fix, so the answer is often "upgrade package X to version Y". It runs as
-a web page, as a search command, and as a wrapper that catches a crash and searches for It.
+a web page, as a search command, and as a wrapper that catches a crash and searches for it.
 
 Why: a traceback is mostly file paths, line numbers and memory addresses, so keyword search buries the useful part.
 Existing stack-trace similarity work (ReBucket, TraceSim, S3M, GPTrace) groups crashes inside a single product, and
@@ -41,9 +41,17 @@ How the ranking works:
      with a weighted edit distance.
    - This is combined with exception-type agreement and message overlap.
 4. **Fusion:** reciprocal rank fusion of all rankings. `evaluate --ltr` also trains LambdaMART (LightGBM) on the dev split.
-5. **Fix linking:** merged PRs with "fixes #N" or "closes #N" are linked to issue N. A treeless git clone answers
-   `git tag --contains <merge commit>`, which gives the fixed-in release with no API calls. Each fix is marked
-   `released`, `unreleased` (merged but not tagged yet) or `unknown`.
+5. **Fix linking:** merged PRs with "fixes #N" or "closes #N" are linked to issue N. A treeless git clone gives the
+   first release tag that contains the merge commit, with no API calls (one `git rev-list` per tag, oldest release
+   first, so each commit gets its lowest release). Each fix is marked `released`, `unreleased` (merged but not
+   tagged yet) or `unknown`. Issues with no closing PR get no link; we do not guess one.
+   - **Backports:** one `git log --all` pass per clone finds other commits that carry the same PR ("Backport PR #N",
+     `backport-N` branches, the `(#N)` squash suffix kept by cherry-picks, `cherry picked from commit`). `fixed_in`
+     is the lowest release over the main-line commit and these copies; `fixed_in_mainline` and `via` say which won.
+   - **Merge strategies:** merge, squash and rebase merges all leave `merge_commit_sha` on the base branch with the
+     whole change reachable from it, so tag containment is correct for each; the strategy (from the commit's parent
+     count and squash suffix) is recorded per PR. For old PRs, GitHub's `merge_commit_sha` is often its test merge,
+     which is on no branch; there we use the real merge commit, found by its subject "Merge pull request #N from".
 
 ## Setup
 ```bash
@@ -52,7 +60,7 @@ py -3.12 -m venv .venv                     # or: python3.12 -m venv .venv
 .venv/Scripts/python -m pip install -r requirements.txt     # Linux / HPRC: .venv/bin/python
 .venv/Scripts/python -m pip install -e . --no-deps
 cp .env.example .env    # paste a GitHub token into .env (never commit it)
-.venv/Scripts/python -m pytest              # 26 tests, about 5 s
+.venv/Scripts/python -m pytest              # 31 tests, about 5 s
 ```
 Commands below are written as `tbsearch ...`. On Windows without activating the venv, use
 `.venv/Scripts/python -m tbsearch ...`.
@@ -64,7 +72,12 @@ tbsearch crawl --repo psf/requests      # one repo
 tbsearch build
 tbsearch fixlink                        # clones each repo with --filter=tree:0 (tens of MB each)
 tbsearch index --dense-model intfloat/e5-large-v2    # dense on HPRC; --no-dense or e5-small-v2 on a laptop
-tbsearch evaluate --ltr --name main     # add --github for the GitHub-search baseline (slow, rate limited)
+tbsearch evaluate --ltr --name main_leakfree   # add --github for the GitHub-search baseline (slow, rate limited)
+tbsearch evaluate --ltr --labels strict --name strict_leakfree
+tbsearch evaluate --ltr --split query --candidates all --name main_leaky   # the old, leakier protocol
+tbsearch fixlink --report               # coverage -> runs/fixlink/coverage.{md,json}
+tbsearch fixlink --sample-check 50      # links to verify by hand -> runs/fixlink/manual_check.csv
+tbsearch fixlink --score-check runs/fixlink/manual_check.csv   # accuracy with 95% Wilson intervals
 
 tbsearch search my_traceback.txt        # or pipe a traceback on stdin
 tbsearch run -- python train.py         # runs the script; if it crashes, searches for the traceback
@@ -88,7 +101,10 @@ tbsearch serve                          # demo web page at http://127.0.0.1:7860
 
 The example buttons take a traceback from an indexed issue and hide that issue from the results, the same way the
 evaluation removes the query from the index. Issues that a maintainer marked as a duplicate are listed first; for
-those the page also reports where each ranker puts the original.
+those the page also reports where each ranker puts the original. Among them, test queries where the fused ranking
+beats keyword BM25 come first (`web.demo_order`), so the buttons are favourable examples; the numbers section shows
+the averages. `web.DEMO_LEAD` puts pandas#56777 first by hand: the top query by that rule, pandas#39126, finds an
+original whose only closing PR adds a test, so its fixed-in release is wrong.
 
 The page uses system fonts and no external files, so the demo does not need a network connection once the E5 model
 is in the Hugging Face cache.
@@ -104,9 +120,15 @@ results GitHub rejects page numbers, so the crawler follows the cursor in the `L
   (not hedged, issue closed); each pair records `source` = `strict` or `closing`, and
   `evaluate --labels strict` uses only the exact marks.
 - **Queries:** by default, the duplicate's traceback only (what a user would paste).
-- **Split:** by time, with the oldest 30% as dev, used to tune the similarity weights and train LambdaMART; the rest is test.
+- **Split:** by duplicate family (a connected group of issues linked by duplicate marks). Families are ordered by
+  their first query; the oldest, about 30% of queries, are dev (tune the similarity weights, train LambdaMART) and
+  the rest are test. No family is in both splits. `--split query` gives the old per-query time split.
+- **Candidates:** a query filed at time t can only retrieve issues created before t, and only those count as
+  relevant. `--candidates all` hides only the query itself (the old setting). BM25 and frame IDF statistics are
+  still computed over the whole corpus.
 - **Metrics:** MRR, Recall@1/10 (the duplicate-bug-report "recall rate": the share of queries with a relevant issue
-  in the top k) and nDCG@10, with a paired Wilcoxon test against BM25 on raw text.
+  in the top k) and nDCG@10, with a paired Wilcoxon test against BM25 on raw text. Each ablation is also tested
+  against the full method it comes from ("p vs full method").
 - **Ablations:** printed paths instead of modules (`tbsim_nonorm`), no frame weights (`tbsim_uniform`), set overlap
   instead of alignment (`tbsim_set`), and fusion without traceback similarity (`rrf_no_tbsim`).
 
@@ -123,15 +145,36 @@ data/              crawl output, processed corpus, git clones (git-ignored)
 indexes/, runs/    indexes and evaluation runs (git-ignored)
 ```
 
+## Results so far
+From `runs/main_leakfree/report.md` (`evaluate --ltr --name main_leakfree`, e5-small-v2 dense index): 85 test
+queries, 36 dev, 117 duplicate families with none in both splits, only issues filed before each query searchable.
+
+| Method | MRR | R@1 | R@10 | p vs BM25 raw |
+|---|---|---|---|---|
+| BM25 on raw text (baseline) | **0.414** | **0.329** | **0.553** | |
+| Fused (RRF) | 0.359 | 0.282 | 0.506 | 0.13 |
+| Traceback similarity | 0.355 | 0.306 | 0.447 | 0.047 |
+| LambdaMART | 0.354 | 0.294 | 0.447 | 0.066 |
+| Dense E5 | 0.199 | 0.153 | 0.282 | < 0.001 |
+
+- Keyword BM25 is best. Under the old protocol (`runs/main_leaky`), fused looked better (MRR 0.373 vs 0.345), but
+  part of that came from issues filed after the query.
+- Path normalization is the one component that clearly helps: traceback similarity drops from 0.355 to 0.260 without
+  it (p = 0.004). Frame weighting and alignment are not significant.
+- Fix linking (`runs/fixlink/coverage.md`): 3,022 of 10,899 issues with a traceback (27.7%) link to a closing PR;
+  2,938 released, 47 unreleased, 37 unknown; 623 ship earlier through a backport. Link accuracy waits on the manual
+  check (`runs/fixlink/manual_check.csv`).
+
 ## Status
-- [x] Proposal (due Oct 17)
-- [x] Code for the whole pipeline (Oct 17).
-  - Tested end to end on a small live pandas sample: 2,000 issues and PRs, 3,000 comments, 445 merged PRs.
-  - The full evaluation needs a token and a full crawl.
-- [ ] M1 (Oct 25): corpus crawled and parsed, duplicate test set built
-- [ ] M2 (Nov 4): evaluation run on the test set, dense index built on HPRC
-- [ ] M3 (Nov 14): tuned results, ablations, LambdaMART, GitHub baseline, user study
-- [ ] Presentation with live demo (Nov 23 – Dec 2), final report (Dec 5)
+- [x] Proposal (Oct 17)
+- [x] M1: Core 4 crawled (pandas, numpy, scikit-learn, transformers): 75,050 issues, 10,899 with a traceback,
+  121 duplicate pairs
+- [x] M2: BM25, dense (e5-small-v2 on a laptop) and traceback similarity evaluated end to end; demo page
+- [x] M3: fusion, LambdaMART, ablations, fix linking
+- [x] Leak-resistant evaluation and backport-aware fix linking (after the proposal feedback, Nov 28)
+- [ ] Manual check of 50 fix links
+- [ ] Not done: GitHub-search baseline, user study
+- [ ] Presentation with live demo (Nov 30), final report (Dec 5)
 
 ## AI use
 Per the course policy, every file an AI assistant helped write says so in a comment at the top. The code, tests,

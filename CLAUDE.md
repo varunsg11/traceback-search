@@ -57,7 +57,29 @@ This is a CSCE 670 (Information Storage & Retrieval, Texas A&M, Fall 2026) **pro
     queries where fused beats BM25 (`web.demo_order`), one per repo. Best demo: pandas#39126 (TypeError), fused
     ranks the marked original #38947 at #1, keyword BM25 at #6. Say on stage that it is a favourable example and
     point to the averages table.
-- **Next:** rehearse the demo, slides, report. Update this section as phases finish.
+- **Nov 28 (instructor feedback on the proposal, presentation slot Nov 30):** the instructor asked for (1) duplicate
+  families kept in one split, (2) candidates restricted to issues filed before each query, (3) explicit handling of
+  backports and merge strategies, (4) fix-link coverage reported next to the accuracy of manual checks. All four
+  are implemented; 31 tests pass.
+  - `evaluate` now defaults to `--split family --candidates before`. Runs: `runs/main_leakfree` (headline),
+    `runs/strict_leakfree`, `runs/main_leaky` (old protocol, reproduces `runs/main` exactly).
+  - **Leak-free headline is negative:** BM25 raw MRR 0.414 is best; fused RRF 0.359 (p = 0.13 vs BM25);
+    tbsim 0.355 is significantly *worse* than BM25 (p = 0.047). Per query, fused beats BM25 on 15, loses on 26,
+    ties 44. The family split changed nothing (no family straddled); the time restriction caused the flip.
+  - **Correction:** the old "normalization p = 0.009" was tbsim_nonorm vs BM25. Against tbsim itself it is
+    p = 0.030 (old) / 0.004 (leak-free). Reports now have a "p vs full method" column. Weighting and alignment
+    ablations are not significant.
+  - `fixlink` handles backports and legacy merges: 3,022 of 10,899 traceback issues (27.7%) link to a closing PR;
+    2,938 released, 47 unreleased, 37 unknown (was 276 unknown); 623 ship earlier via a backport.
+    `fixlink --report`, `--sample-check 50` (CSV for teammates to fill), `--score-check` (Wilson CI).
+  - **Known wrong link:** pandas#38947 (found by the old best demo query pandas#39126) is "closed" by PR #46451,
+    which only adds a test (title starts with TST), so the page says fixed in 1.5.0. pandas#20756 has the same
+    problem. Not fixed in the data (no guessing); mention it as an error type.
+  - **Nov 29: demo now leads with pandas#56777** (`web.DEMO_LEAD`; AttributeError on Int64Dtype): fused ranks the
+    marked original #55069 at #1, keyword BM25 at #2; its fix PR #57173 shipped in 2.2.1 through a backport, while the
+    main line only has it in 3.0.0. The other buttons: numpy#16198, transformers#23233, scikit-learn#29042.
+  - Slides: Claude artifact https://claude.ai/artifact/4H5fGyY8fLns59oku9EgTh (13 slides, speaker notes).
+- **Next:** teammates fill `runs/fixlink/manual_check.csv`; rehearse the demo; write the ACL report (Dec 5).
 
 ## Course context
 - **Instructor:** Yu Zhang (TAMU). He works on text mining and language models for scientific literature, and he is the
