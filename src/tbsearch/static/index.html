@@ -618,6 +618,7 @@ function renderNumbers(info) {
   e.append(el("p", { class: "sub", text:
     `Run "${ev.name}": ${plural(ev.n_test, "test query", "test queries")} (${fmtInt(ev.n_dev)} older ones used for tuning). ` +
     "Each query is an issue a maintainer marked as a duplicate; the target is the original. " +
+    (ev.leak_free ? "Each duplicate family stays in one split, and only issues filed before the query can be found. " : "") +
     "Duplicate marks are incomplete, so recall is a lower bound." }));
   const num = (v) => (typeof v === "number" ? v.toFixed(3) : "");
   const rows = Object.entries(ev.metrics).sort((a, b) => (b[1].MRR || 0) - (a[1].MRR || 0)).map(([m, v]) => ({

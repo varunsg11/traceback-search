@@ -111,10 +111,16 @@ def search_payload(searcher: Searcher, text: str, k: int = 10, exclude_id: str |
                                  for i in sorted(known) if i in searcher.pos}}
 
 
+# Example shown first in the demo, chosen by hand (Nov 29). The top query by fused-vs-BM25 gain,
+# pandas#39126, finds #38947, whose only closing PR (#46451) just adds a test, so its "fixed in"
+# release is wrong. pandas#56777 finds #55069, fixed by a bug-fix PR backported to 2.2.1.
+DEMO_LEAD = ["pandas-dev/pandas#56777"]
+
+
 def demo_order(index: str) -> list[str]:
     """Test queries of the latest evaluation, those where the fused ranking does best against the
-    BM25 baseline first. Used only to choose the example buttons; the page's numbers section
-    still shows the averages over all test queries."""
+    BM25 baseline first (after DEMO_LEAD). Used only to choose the example buttons; the page's
+    numbers section still shows the averages over all test queries."""
     ev = _latest_eval(index)
     path = config.RUNS / ev["name"] / "per_query.jsonl" if ev else None
     if not path or not path.exists():
@@ -123,7 +129,9 @@ def demo_order(index: str) -> list[str]:
     # Largest gain of fused over BM25 first; keep only queries where fused ranks a relevant issue in
     # the top 3 (reciprocal rank >= 1/3).
     rows.sort(key=lambda r: (-(r["rrf"]["rr"] - r["bm25_raw"]["rr"]), -r["rrf"]["rr"]))
-    return [r["query"] for r in rows if r["rrf"]["rr"] >= 1 / 3]
+    good = [r["query"] for r in rows if r["rrf"]["rr"] >= 1 / 3]
+    lead = [q for q in DEMO_LEAD if q in good]
+    return lead + [q for q in good if q not in lead]
 
 
 def examples_payload(searcher: Searcher, relevance: dict[str, set[str]] | None = None,
@@ -160,16 +168,21 @@ def examples_payload(searcher: Searcher, relevance: dict[str, set[str]] | None =
 
 def _latest_eval(index: str) -> dict | None:
     """The newest runs/<name>/metrics.json computed on this index with all duplicate labels
-    (runs made with --labels strict are a robustness check, not the headline table)."""
+    (runs made with --labels strict are a robustness check, not the headline table).
+    Leak-free runs (family split, only issues filed before the query as candidates) win over
+    older or --candidates all runs, whatever their age."""
     # Newest run first, by file modification time.
     runs = sorted(config.RUNS.glob("*/metrics.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for path in runs:
-        summary = json.loads(path.read_text(encoding="utf-8"))
-        if summary.get("index") == index and summary.get("labels", "all") == "all":
-            return {"name": path.parent.name, "n_test": summary["n_test"], "n_dev": summary["n_dev"],
-                    "mode": summary["mode"], "metrics": summary["metrics"],
-                    "params": summary.get("params"),
-                    "cross_repo_queries": summary.get("cross_repo_queries")}
+    summaries = [(p, json.loads(p.read_text(encoding="utf-8"))) for p in runs]
+    usable = [(p, s) for p, s in summaries if s.get("index") == index and s.get("labels", "all") == "all"]
+    leak_free = [(p, s) for p, s in usable
+                 if s.get("candidates") == "before" and s.get("split", {}).get("split") == "family"]
+    for path, summary in (leak_free or usable)[:1]:
+        return {"name": path.parent.name, "n_test": summary["n_test"], "n_dev": summary["n_dev"],
+                "mode": summary["mode"], "metrics": summary["metrics"],
+                "params": summary.get("params"),
+                "cross_repo_queries": summary.get("cross_repo_queries"),
+                "leak_free": bool(leak_free)}
     return None
 
 
