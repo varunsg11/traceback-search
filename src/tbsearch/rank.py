@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config, tbparse
-from .bm25 import BM25, tokenize
+from .bm25 import BM25, as_index, tokenize
 from .fixlink import load_fixes
 from .similarity import FrameIDF, SimParams, traceback_similarity
 
@@ -74,6 +74,8 @@ class Searcher:
         # Row i of meta, both BM25 indexes, segments and dense is the same issue; pos maps an issue id
         # back to its row.
         self.pos = {m["id"]: i for i, m in enumerate(self.meta)}
+        # Creation time of every row (ISO 8601 strings sort by time), for time-restricted evaluation.
+        self.created = np.array([m["created_at"] for m in self.meta])
         self.bm25_raw = BM25.load(self.dir / "bm25_raw")
         self.bm25_tb = BM25.load(self.dir / "bm25_tb")
         with open(self.dir / "segments.pkl", "rb") as f:
@@ -121,10 +123,12 @@ class Searcher:
         out.sort(key=lambda x: (-x[1], x[0]))
         return out
 
-    def rankings(self, text: str, exclude: set[int] | None = None, ablations: bool = False,
+    def rankings(self, text: str, exclude=None, ablations: bool = False,
                  qsegs: list[tbparse.Segment] | None = None) -> tuple[dict[str, list[int]], dict]:
-        """All rankings for one query plus per-candidate component scores."""
-        exclude = exclude or set()
+        """All rankings for one query plus per-candidate component scores.
+
+        exclude: rows that may not be returned (a set or a NumPy index array)."""
+        exclude = set() if exclude is None else exclude
         n = self.n_candidates
         qsegs = self.parse_query(text) if qsegs is None else qsegs
         ranked: dict[str, list[tuple[int, float]]] = {}
@@ -134,8 +138,8 @@ class Searcher:
             ranked["bm25_tb"] = self.bm25_tb.topk(tbparse.tb_tokens(qsegs), n, exclude)
         if self.dense is not None:
             s = self._dense_scores(text)
-            if exclude:
-                s[list(exclude)] = -np.inf
+            if len(exclude):
+                s[as_index(exclude)] = -np.inf
             top = np.argsort(-s)[:n]
             ranked["dense"] = [(int(i), float(s[i])) for i in top]
         # The candidate pool is the union of the first-stage results.

@@ -34,6 +34,13 @@ def tokenize(text: str, max_chars: int = 20000) -> list[str]:
     return [t for t in TOKEN.findall(text[:max_chars].lower()) if t not in STOPWORDS]
 
 
+def as_index(exclude) -> np.ndarray:
+    """A set or array of row numbers as an integer array, for NumPy fancy indexing."""
+    if isinstance(exclude, np.ndarray):
+        return exclude
+    return np.fromiter(exclude, dtype=np.int64, count=len(exclude))
+
+
 class BM25:
     def __init__(self, k1: float = 1.2, b: float = 0.75):
         self.k1, self.b = k1, b
@@ -79,11 +86,12 @@ class BM25:
         # A document's score is the sum of its precomputed weights for the query terms.
         return np.asarray(self.W[:, ids].sum(axis=1)).ravel()
 
-    def topk(self, query: list[str], k: int, exclude: set[int] | None = None) -> list[tuple[int, float]]:
+    def topk(self, query: list[str], k: int, exclude=None) -> list[tuple[int, float]]:
         s = self.scores(query)
-        # Excluded documents (the query issue itself during evaluation) get score 0.
-        if exclude:
-            s[list(exclude)] = 0.0
+        # Excluded documents (during evaluation: the query issue and every issue filed after it) get
+        # score 0. exclude is a set of rows or a NumPy index array.
+        if exclude is not None and len(exclude):
+            s[as_index(exclude)] = 0.0
         # Only documents sharing at least one term are returned; the stable sort keeps ties in index order.
         nz = np.flatnonzero(s > 0)
         if len(nz) == 0:

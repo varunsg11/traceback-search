@@ -5,8 +5,17 @@ only the duplicate's traceback (what a user would paste); --mode issue uses its 
 Relevant = the original #N plus every other issue marked as a duplicate of #N (the same bug),
 minus the query itself, which is also removed from the index for that query.
 
-Pairs are split by time: the oldest --dev-frac are the dev split (used to tune the traceback
-similarity weights and, with --ltr, to train LambdaMART); the rest are the test split.
+Leakage controls (both on by default, following the instructor's proposal feedback):
+- Split by duplicate family. A family is a connected group of issues linked by duplicate marks
+  (an original, its duplicates, duplicates of those). Families are ordered by their first query's
+  creation time; the oldest families, about --dev-frac of the queries, form the dev split (used to
+  tune the traceback-similarity weights and, with --ltr, to train LambdaMART); the rest are test.
+  A family never has queries in both splits. --split query restores the old per-query time split.
+- Time-restricted candidates. For a query filed at time t, only issues created before t can be
+  retrieved, and only those count as relevant. --candidates all restores the old setting, in which
+  only the query issue itself is hidden.
+Not controlled: BM25 and frame IDF statistics are computed over the whole corpus, later issues
+included (the index is built once, not once per query).
 Writes runs/<name>/metrics.json, per_query.jsonl and report.md.
 """
 # Written with help from Claude (AI assistant).
@@ -30,8 +39,57 @@ from .similarity import SimParams
 
 # Every method is compared with keyword BM25 on the raw text.
 BASELINE = "bm25_raw"
+# Each ablation is also tested against the full method it removes a part from.
+PARENT = {"tbsim_nonorm": "tbsim", "tbsim_uniform": "tbsim", "tbsim_set": "tbsim",
+          "rrf_no_tbsim": "rrf", "rrf_no_dense": "rrf"}
 # Tuning grid: 3 x 3 = 9 settings, each a full pass over the dev queries.
 GRID = {"alpha": [0.5, 1.0, 2.0], "w_frames": [0.4, 0.6, 0.8]}
+
+
+def families(pairs: list[dict]) -> dict[str, str]:
+    """issue id -> family id, where a family is a connected component of the duplicate graph.
+
+    Union-find: an issue that is a duplicate in one pair and an original in another joins both
+    groups, so a family can be wider than "one original and its duplicates"."""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]  # path halving
+            x = parent[x]
+        return x
+
+    for p in pairs:
+        a, b = find(p["query"]), find(p["original"])
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+    return {x: find(x) for x in list(parent)}
+
+
+def split_queries(queries: list[dict], dev_frac: float, by: str = "family") -> tuple[list, list, dict]:
+    """(dev, test, stats). Queries must be sorted by creation time.
+
+    by="query": the oldest dev_frac of the queries are dev. by="family": whole families are
+    assigned, oldest first (by their first query), until dev holds about dev_frac of the queries."""
+    n_dev = int(len(queries) * dev_frac)
+    if by == "query":
+        dev, test = queries[:n_dev], queries[n_dev:]
+    else:
+        groups: dict[str, list[dict]] = defaultdict(list)
+        for q in queries:
+            groups[q["family"]].append(q)
+        dev, test = [], []
+        for fam in sorted(groups.values(), key=lambda g: g[0]["created_at"]):
+            (dev if len(dev) < n_dev else test).extend(fam)
+        dev.sort(key=lambda q: q["created_at"])
+        test.sort(key=lambda q: q["created_at"])
+    dev_fams = {q["family"] for q in dev}
+    test_fams = {q["family"] for q in test}
+    stats = {"split": by, "families": len(dev_fams | test_fams),
+             "families_in_both_splits": len(dev_fams & test_fams),
+             "test_queries_with_family_in_dev": sum(q["family"] in dev_fams for q in test)}
+    return dev, test, stats
 
 
 def load_queries(processed: Path = config.PROCESSED, labels: str = "all") -> list[dict]:
@@ -42,10 +100,12 @@ def load_queries(processed: Path = config.PROCESSED, labels: str = "all") -> lis
     cluster = defaultdict(set)
     for p in pairs:
         cluster[p["original"]].update([p["original"], p["query"]])
+    family = families(pairs)
     queries = {}
     for p in pairs:
         q = queries.setdefault(p["query"], {"query": p["query"], "created_at": p["query_created_at"],
-                                            "relevant": set(), "originals": set()})
+                                            "relevant": set(), "originals": set(),
+                                            "family": family[p["query"]]})
         # Relevant = the query's cluster minus the query, so other duplicates of the original count too.
         q["relevant"] |= cluster[p["original"]] - {p["query"]}
         q["originals"].add(p["original"])
@@ -61,19 +121,26 @@ def query_text(row: dict, mode: str) -> str:
 
 
 def _run_queries(searcher: Searcher, queries: list[dict], docs: dict, mode: str, ablations: bool,
-                 desc: str) -> list[dict]:
+                 desc: str, candidates: str = "before") -> list[dict]:
     out = []
     for q in tqdm(queries, desc=desc, unit="query"):
         row = docs[q["query"]]
         qi = searcher.pos.get(q["query"])
         # Hide the query issue from the index for this query, or it would simply find itself.
         exclude = {qi} if qi is not None else set()
+        if candidates == "before":
+            # Also hide every issue created at or after the query: the reporter could not have
+            # found them. The query has the same timestamp as itself, so it is hidden too.
+            exclude = np.flatnonzero(searcher.created >= q["created_at"])
         text = query_text(row, mode)
         # Reuse the segments parsed at build time instead of parsing the query text again.
         qsegs = [tbparse.Segment.from_dict(s) for s in row["segments"]]
         tbparse.normalize(qsegs, searcher.known)
         ids, details = searcher.rankings(text, exclude=exclude, ablations=ablations, qsegs=qsegs)
         relevant = {searcher.pos[r] for r in q["relevant"] if r in searcher.pos}
+        if candidates == "before":
+            # A duplicate filed after the query cannot be found, so it does not count as relevant.
+            relevant = {d for d in relevant if searcher.created[d] < q["created_at"]}
         out.append({"query": q["query"], "relevant": relevant, "ids": ids, "details": details})
     return out
 
@@ -83,7 +150,8 @@ def _score(results: list[dict], method: str) -> list[dict]:
     return [per_query(r["ids"].get(method, []), r["relevant"]) for r in results]
 
 
-def tune(searcher: Searcher, dev: list[dict], docs: dict, mode: str) -> tuple[SimParams, list]:
+def tune(searcher: Searcher, dev: list[dict], docs: dict, mode: str,
+         candidates: str = "before") -> tuple[SimParams, list]:
     """Grid-search the traceback-similarity weights on the dev split (MRR of the tbsim ranking)."""
     log = []
     best, best_mrr = searcher.params, -1.0
@@ -93,7 +161,7 @@ def tune(searcher: Searcher, dev: list[dict], docs: dict, mode: str) -> tuple[Si
         p = replace(searcher.params, alpha=alpha, w_frames=wf, w_type=(1 - wf) / 2,
                     w_message=(1 - wf) / 2)
         searcher.params = p
-        res = _run_queries(searcher, dev, docs, mode, False, f"tune a={alpha} wf={wf}")
+        res = _run_queries(searcher, dev, docs, mode, False, f"tune a={alpha} wf={wf}", candidates)
         mrr = summarize(_score(res, "tbsim")).get("MRR", 0.0)
         log.append({"alpha": alpha, "w_frames": wf, "dev_MRR_tbsim": mrr})
         if mrr > best_mrr:
@@ -175,28 +243,31 @@ def ltr(dev_res: list[dict], test_res: list[dict]) -> None:
 def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
         limit: int | None = None, no_tune: bool = False, use_ltr: bool = False,
         github: bool = False, use_dense: bool = True, name: str | None = None,
-        labels: str = "all") -> dict:
+        labels: str = "all", split: str = "family", candidates: str = "before") -> dict:
     """Run the full evaluation (tune on dev, score on test) and write it to runs/<name>/."""
     searcher = Searcher(index, use_dense=use_dense)
     docs = {r["id"]: r for r in read_jsonl(config.PROCESSED / "issues.jsonl")}
     queries = [q for q in load_queries(labels=labels) if q["query"] in docs]
     if limit:
         queries = queries[:limit]
-    # Queries are sorted by creation time: the oldest dev_frac become dev, the newest are test.
-    n_dev = int(len(queries) * dev_frac)
-    dev, test = queries[:n_dev], queries[n_dev:]
-    print(f"{len(queries)} queries: {len(dev)} dev / {len(test)} test (time split)")
+    # Queries are sorted by creation time; older families become dev, newer ones test.
+    dev, test, split_stats = split_queries(queries, dev_frac, split)
+    # For the report: how much a plain per-query split would have leaked.
+    _, _, query_split_stats = split_queries(queries, dev_frac, "query")
+    print(f"{len(queries)} queries: {len(dev)} dev / {len(test)} test (time split by {split}); "
+          f"{split_stats['families']} families, {split_stats['families_in_both_splits']} in both splits "
+          f"(per-query split: {query_split_stats['families_in_both_splits']}); candidates: {candidates}")
     if not test:
         raise SystemExit("no test queries; crawl more data first")
 
     tuning = []
     if dev and not no_tune:
-        _, tuning = tune(searcher, dev, docs, mode)
+        _, tuning = tune(searcher, dev, docs, mode, candidates)
     print(f"traceback similarity params: {asdict(searcher.params)}")
 
-    test_res = _run_queries(searcher, test, docs, mode, True, "test")
+    test_res = _run_queries(searcher, test, docs, mode, True, "test", candidates)
     if use_ltr and dev:
-        dev_res = _run_queries(searcher, dev, docs, mode, False, "dev (ltr)")
+        dev_res = _run_queries(searcher, dev, docs, mode, False, "dev (ltr)", candidates)
         ltr(dev_res, test_res)
     if github:
         from .github import GitHub
@@ -218,12 +289,18 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
         s = summarize(per_method[m])
         if m != BASELINE and base_rr:
             s["p_vs_bm25_raw"] = paired_wilcoxon([x["rr"] for x in per_method[m]], base_rr)
+        if PARENT.get(m) in per_method:
+            s["p_vs_parent"] = paired_wilcoxon([x["rr"] for x in per_method[m]],
+                                               [x["rr"] for x in per_method[PARENT[m]]])
         metrics[m] = s
 
     # Outputs: metrics.json (summary), per_query.jsonl (one row per test query), report.md (table).
     out = config.RUNS / (name or time.strftime("eval_%Y%m%d_%H%M%S"))
     out.mkdir(parents=True, exist_ok=True)
     summary = {"index": index, "mode": mode, "labels": labels, "n_dev": len(dev), "n_test": len(test),
+               "split": split_stats, "per_query_split_would_leak": query_split_stats,
+               "candidates": candidates,
+               "test_queries_without_relevant": sum(not r["relevant"] for r in test_res),
                "params": asdict(searcher.params), "tuning": tuning, "metrics": metrics,
                "cross_repo_queries": sum(any(o.split("#")[0] != q["query"].split("#")[0]
                                              for o in q["originals"]) for q in test)}
@@ -242,19 +319,27 @@ def run(index: str = "default", mode: str = "traceback", dev_frac: float = 0.3,
 
 
 def render_report(summary: dict) -> str:
-    lines = [f"Test queries: {summary['n_test']} (dev: {summary['n_dev']}), query mode: {summary['mode']}",
-             "", "| Method | MRR | R@1 | R@10 | nDCG@10 | p vs bm25_raw |", "|---|---|---|---|---|---|"]
+    lines = [f"Test queries: {summary['n_test']} (dev: {summary['n_dev']}), query mode: {summary['mode']}"]
+    if "split" in summary:
+        sp = summary["split"]
+        lines.append(f"Split by {sp['split']}: {sp['families']} duplicate families, "
+                     f"{sp['families_in_both_splits']} in both splits; candidates: {summary['candidates']}")
+    lines += ["", "| Method | MRR | R@1 | R@10 | nDCG@10 | p vs bm25_raw | p vs full method |",
+              "|---|---|---|---|---|---|---|"]
     # Rows sorted by MRR, best first.
     for m, s in sorted(summary["metrics"].items(), key=lambda kv: -kv[1].get("MRR", 0)):
         p = s.get("p_vs_bm25_raw")
         p_str = "" if m == BASELINE else ("tied" if p is None else f"{p:.3g}")
-        lines.append(f"| {m} | {s['MRR']:.3f} | {s['R@1']:.3f} | {s['R@10']:.3f} | {s['nDCG@10']:.3f} | {p_str} |")
+        pp = s.get("p_vs_parent")
+        pp_str = f"{pp:.3g} (vs {PARENT[m]})" if pp is not None else ("tied" if m in PARENT else "")
+        lines.append(f"| {m} | {s['MRR']:.3f} | {s['R@1']:.3f} | {s['R@10']:.3f} | {s['nDCG@10']:.3f} | {p_str} "
+                     f"| {pp_str} |")
     return "\n".join(lines)
 
 
 def main(args) -> None:
     run(args.index, args.mode, args.dev_frac, args.limit, args.no_tune, args.ltr, args.github,
-        not args.no_dense, args.name, args.labels)
+        not args.no_dense, args.name, args.labels, args.split, args.candidates)
 
 
 def add_arguments(p) -> None:
@@ -262,7 +347,7 @@ def add_arguments(p) -> None:
     p.add_argument("--mode", choices=["traceback", "issue"], default="traceback",
                    help="traceback: query with the parsed traceback only; issue: title + body")
     p.add_argument("--dev-frac", type=float, default=0.3,
-                   help="share of the oldest queries used as the dev split")
+                   help="share of the queries (oldest families first) used as the dev split")
     p.add_argument("--limit", type=int, default=None, help="use only the first N queries (by time)")
     p.add_argument("--no-tune", action="store_true", help="keep the default similarity weights")
     p.add_argument("--ltr", action="store_true", help="train LambdaMART on dev, evaluate on test")
@@ -271,3 +356,8 @@ def add_arguments(p) -> None:
     p.add_argument("--name", default=None, help="run folder name under runs/")
     p.add_argument("--labels", choices=["all", "strict"], default="all",
                    help='strict: only exact "Duplicate of #N" marks, without closing comments')
+    p.add_argument("--split", choices=["family", "query"], default="family",
+                   help="family: keep each duplicate family in one split (default); query: old per-query split")
+    p.add_argument("--candidates", choices=["before", "all"], default="before",
+                   help="before: only issues created before the query can be retrieved (default); "
+                        "all: every issue except the query")
