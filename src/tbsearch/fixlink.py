@@ -6,16 +6,38 @@
    (git clone --filter=tree:0) for every tag that contains it: `git tag --contains <sha>`.
    The fixed-in release is the lowest final version among those tags (pre-releases only if
    nothing else contains it). This costs no API calls.
+3. Backports. A fix can reach a release branch as a different commit, so a tag on that branch
+   does not contain the main-line commit. One `git log --all` pass per clone finds those copies:
+   - "Backport PR #N" / "Backport of #N" / branch names like "backport-N" (pandas, numpy);
+   - a subject ending in "(#N)", GitHub's squash suffix, which survives a cherry-pick
+     (transformers, scikit-learn);
+   - "(cherry picked from commit <sha>)" written by `git cherry-pick -x`;
+   - GitHub's "Merge pull request #N from ..." subject, for PRs whose merge_commit_sha is only
+     GitHub's test merge and sits on no branch (common before about 2014).
+   Commits whose subject starts with "Revert" are skipped. fixed_in is the lowest release over the
+   main-line commit and its copies; fixed_in_mainline keeps the main-line answer, and via says
+   which one won.
+4. Merge strategies. GitHub's merge_commit_sha is the merge commit (merge), the single squashed
+   commit (squash) or the last rebased commit (rebase). All three sit on the base branch and the
+   PR's whole change is reachable from them, so `git tag --contains` is correct for each. We
+   still record the strategy (from the commit's parent count and squash suffix) so coverage can
+   be reported per strategy. A PR with no usable merge commit (empty, or on no branch) can still be
+   resolved through the commits above. A commit the clone has but no branch or tag reaches does
+   not count as known, so such a fix is "unknown", not "unreleased".
 Issues without a linked PR get fixed_in = None ("unknown"); we never guess.
-Caveat: projects that backport fixes to release branches may ship a fix earlier than the first
-tag on the main line; we report the first tag that contains the main-line commit.
+`fixlink --report` writes coverage numbers; `--sample-check N` writes a CSV for the manual
+accuracy check and `--score-check FILE` scores the filled-in CSV.
 """
 # Written with help from Claude (AI assistant).
 from __future__ import annotations
 
+import csv
+import json
+import math
+import random
 import re
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
@@ -34,6 +56,14 @@ CLOSING = re.compile(
 )
 # The version number at the end of a tag name: "v2.1.0" -> "2.1.0", "3.1.0rc0" -> "3.1.0rc0".
 TAG_VERSION = re.compile(r"(\d+(?:\.\d+){1,3}(?:(?:a|b|rc)\d+)?(?:\.post\d+)?)$")
+# "Backport PR #52154", "Backport of #24450", "charris/backport-33277" -> the main-line PR number.
+BACKPORT_REF = re.compile(r"\bback-?port(?:ed)?(?:[-_ ]+|\s+of\s+|\s+pr\s+)+#?(\d{2,6})\b", re.I)
+# GitHub's squash suffix at the end of a subject; a backport of a squash can carry two: "(#1) (#2)".
+SQUASH_SUFFIX = re.compile(r"((?:\s*\(#\d+\))+)\s*$")
+# GitHub's own merge-commit subject. Old PRs (e.g. pandas 2013) often have a merge_commit_sha that is
+# only GitHub's test merge, on no branch; the real merge commit is found through this subject.
+MERGE_SUBJECT = re.compile(r"^Merge pull request #(\d+) from ")
+CHERRY_PICK = re.compile(r"cherry picked from commit ([0-9a-f]{7,40})")
 
 
 def closing_references(text: str, repo: str) -> list[str]:
@@ -101,6 +131,81 @@ def tag_versions(clone: Path) -> dict[str, Version]:
     return out
 
 
+class CommitIndex:
+    """What one `git log --all` pass says about a clone: copies of each PR's change and parent counts."""
+
+    def __init__(self, clone: Path):
+        self.by_pr: dict[int, set[str]] = defaultdict(set)      # PR number -> commits carrying it
+        self.backport_of: dict[int, set[str]] = defaultdict(set)  # PR number -> explicit backports
+        self.cherry: dict[str, set[str]] = defaultdict(set)     # source sha prefix -> picked commits
+        self.parents: dict[str, int] = {}
+        self.subject: dict[str, str] = {}
+        # Commits on the default branch (origin/HEAD); anything else that ships a fix is a backport.
+        self.mainline = set(_git(["rev-list", "refs/remotes/origin/HEAD"], cwd=clone).stdout.split())
+        out = _git(["log", "--all", "--format=%H%x1f%P%x1f%B%x1e"], cwd=clone).stdout
+        for rec in out.split("\x1e"):
+            parts = rec.strip("\n").split("\x1f")
+            if len(parts) != 3:
+                continue
+            sha, parents, body = parts
+            subject = body.split("\n", 1)[0]
+            self.parents[sha] = len(parents.split())
+            self.subject[sha] = subject
+            if subject.lower().startswith("revert"):
+                continue
+            m = MERGE_SUBJECT.match(subject)
+            if m:
+                self.by_pr[int(m[1])].add(sha)
+            m = SQUASH_SUFFIX.search(subject)
+            if m:
+                for n in re.findall(r"#(\d+)", m[1]):
+                    self.by_pr[int(n)].add(sha)
+            for n in BACKPORT_REF.findall(body):
+                self.backport_of[int(n)].add(sha)
+            for src in CHERRY_PICK.findall(body):
+                self.cherry[src[:7]].add(sha)
+
+    def copies(self, pr: int, sha: str | None) -> set[str]:
+        """Commits other than the merge commit that carry this PR's change."""
+        out = self.by_pr.get(pr, set()) | self.backport_of.get(pr, set())
+        if sha:
+            out |= self.cherry.get(sha[:7], set())
+        return out - {sha}
+
+    def merge_strategy(self, pr: int, sha: str | None) -> str:
+        if not sha or sha not in self.parents:
+            return "unknown"
+        if self.parents[sha] > 1:
+            return "merge"
+        m = SQUASH_SUFFIX.search(self.subject.get(sha, ""))
+        if m and str(pr) in re.findall(r"#(\d+)", m[1]):
+            return "squash"
+        return "rebase-or-other"
+
+
+def first_releases(clone: Path, versions: dict[str, Version]) -> dict[str, str]:
+    """sha -> lowest final release whose tag contains it (else the lowest pre-release), for every
+    tagged commit at once.
+
+    Tags are visited in version order; `git rev-list <tag> ^<every lower tag>` lists exactly the
+    commits that first appear in that tag. This is one git call per tag instead of one
+    `git tag --contains` per commit, which was over an hour for pandas once backport copies were added."""
+    out: dict[str, str] = {}
+    for final_only in (True, False):
+        tags = sorted((v, t) for t, v in versions.items()
+                      if not final_only or not (v.is_prerelease or v.is_devrelease))
+        lower: list[str] = []
+        for v, t in tags:
+            refs = [f"refs/tags/{t}"] + [f"^refs/tags/{x}" for x in lower]
+            r = subprocess.run(["git", "rev-list", "--stdin"], cwd=clone, input="\n".join(refs) + "\n",
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+            for sha in r.stdout.split():
+                # The final-only pass runs first, so a final release always wins over a pre-release.
+                out.setdefault(sha, str(v))
+            lower.append(t)
+    return out
+
+
 def first_release_containing(clone: Path, sha: str, versions: dict[str, Version]) -> tuple[str | None, bool]:
     """(lowest release tag containing sha, whether git knows the commit at all)."""
     r = _git(["tag", "--contains", sha], cwd=clone)
@@ -115,6 +220,10 @@ def first_release_containing(clone: Path, sha: str, versions: dict[str, Version]
     return (str(min(pool)) if pool else None), True
 
 
+def _lowest(versions: list[str]) -> str | None:
+    return str(min(Version(v) for v in versions)) if versions else None
+
+
 def build_fixes(repos: list[str] | None = None, clone: bool = True, update: bool = False,
                 only: set[str] | None = None, out: Path = config.PROCESSED / "fixes.jsonl") -> int:
     links = link_pull_requests(repos)
@@ -126,24 +235,53 @@ def build_fixes(repos: list[str] | None = None, clone: bool = True, update: bool
     for repo, ids in sorted(by_repo.items()):
         clone_dir = ensure_clone(repo, update) if clone else None
         versions = tag_versions(clone_dir) if clone_dir else {}
+        commits = CommitIndex(clone_dir) if clone_dir else None
+        releases = first_releases(clone_dir, versions) if clone_dir else {}
+
+        def release_of(sha: str) -> tuple[str | None, bool]:
+            # (lowest release containing sha, whether the clone knows the commit at all)
+            return releases.get(sha), sha in commits.parents
+
         for iid in tqdm(ids, desc=f"fixlink {repo}", unit="issue", leave=False):
             # Several PRs can close one issue; the one in the earliest release wins.
             prs = sorted(links[iid], key=lambda p: p["merged_at"])
             best_version, best_pr, seen_commit = None, None, False
-            if clone_dir:
+            mainline, via, strategy, n_copies = [], None, "unknown", 0
+            if commits is not None:
                 for pr in prs:
                     # A PR from another repo is not in this clone, so its release cannot be looked up here.
-                    if pr["repo"] != repo or not pr["sha"]:
+                    if pr["repo"] != repo:
                         continue
-                    v, known_commit = first_release_containing(clone_dir, pr["sha"], versions)
-                    seen_commit |= known_commit
-                    if v and (best_version is None or Version(v) < Version(best_version)):
-                        best_version, best_pr = v, pr["url"]
+                    pr["merge_strategy"] = commits.merge_strategy(pr["pr"], pr["sha"])
+                    if strategy == "unknown":
+                        strategy = pr["merge_strategy"]
+                    copies = commits.copies(pr["pr"], pr["sha"])
+                    n_copies += len(copies)
+                    for sha in [pr["sha"]] + sorted(copies):
+                        if not sha:
+                            continue
+                        v, known_commit = release_of(sha)
+                        seen_commit |= known_commit
+                        on_main = sha in commits.mainline
+                        if v and on_main:
+                            mainline.append(v)
+                        if v and (best_version is None or Version(v) < Version(best_version)):
+                            best_version, best_pr = v, pr["url"]
+            fixed_in_mainline = _lowest(mainline)
+            # via: did the earliest release come from the default branch, or from a commit on a
+            # release branch that ships the fix earlier?
+            if best_version is None:
+                via = None
+            elif fixed_in_mainline is not None and Version(fixed_in_mainline) == Version(best_version):
+                via = "mainline"
+            else:
+                via = "backport"
             # released: a tag contains the fix; unreleased: merged but in no tag yet;
             # unknown: no clone, no merge commit, or git does not know the commit.
             status = "released" if best_version else ("unreleased" if seen_commit else "unknown")
             rows.append({"issue": iid, "prs": prs, "fixed_in": best_version, "status": status,
-                         "fix_pr": best_pr or prs[0]["url"]})
+                         "fix_pr": best_pr or prs[0]["url"], "fixed_in_mainline": fixed_in_mainline,
+                         "via": via, "merge_strategy": strategy, "n_copies": n_copies})
     return write_jsonl(out, rows)
 
 
@@ -152,7 +290,128 @@ def load_fixes(path: Path = config.PROCESSED / "fixes.jsonl") -> dict[str, dict]
     return {r["issue"]: r for r in read_jsonl(path)}
 
 
+def coverage(fixes: dict[str, dict], processed: Path = config.PROCESSED) -> dict:
+    """Coverage of fix linking over the issues the demo can return (those with a traceback)."""
+    issues = [r for r in read_jsonl(processed / "issues.jsonl") if r["segments"]]
+    originals = {p["original"] for p in read_jsonl(processed / "duplicates.jsonl")}
+
+    def block(rows: list[dict]) -> dict:
+        n = len(rows)
+        st = Counter(fixes[r["id"]]["status"] if r["id"] in fixes else "no_linked_pr" for r in rows)
+        return {"n": n, "linked": n - st["no_linked_pr"], "linked_share": round((n - st["no_linked_pr"]) / n, 3) if n else 0,
+                "released": st["released"], "unreleased": st["unreleased"], "unknown": st["unknown"],
+                "no_linked_pr": st["no_linked_pr"]}
+
+    by_repo = defaultdict(list)
+    for r in issues:
+        by_repo[r["repo"]].append(r)
+    completed = [r for r in issues if r.get("state") == "closed" and r.get("state_reason") == "completed"]
+    linked = [fixes[r["id"]] for r in issues if r["id"] in fixes]
+    return {
+        "issues_with_traceback": block(issues),
+        "closed_as_completed_with_traceback": block(completed),
+        "duplicate_originals": block([r for r in issues if r["id"] in originals]),
+        "by_repo": {repo: block(rows) for repo, rows in sorted(by_repo.items())},
+        "via": dict(Counter(f.get("via") or "none" for f in linked)),
+        "merge_strategy": dict(Counter(f.get("merge_strategy", "unknown") for f in linked)),
+        "backport_earlier_than_mainline": sum(f.get("via") == "backport" for f in linked),
+    }
+
+
+def render_coverage(c: dict) -> str:
+    lines = ["| Issues | n | linked to a PR | released | unreleased | unknown |", "|---|---|---|---|---|---|"]
+    rows = [("with a traceback", c["issues_with_traceback"]),
+            ("closed as completed, with a traceback", c["closed_as_completed_with_traceback"]),
+            ("duplicate originals with a traceback", c["duplicate_originals"])]
+    rows += [(repo, b) for repo, b in c["by_repo"].items()]
+    for name, b in rows:
+        lines.append(f"| {name} | {b['n']} | {b['linked']} ({b['linked_share']:.1%}) | {b['released']} | "
+                     f"{b['unreleased']} | {b['unknown']} |")
+    lines += ["", f"Release found via: {c['via']}",
+              f"Merge strategy of the fixing PR: {c['merge_strategy']}",
+              f"Backport ships the fix earlier than the main-line tag: {c['backport_earlier_than_mainline']}"]
+    return "\n".join(lines)
+
+
+# Columns the checker fills in: y / n / ? (cannot tell).
+CHECK_FIELDS = ["pr_fixes_issue", "fixed_in_correct", "checker", "notes"]
+
+
+def sample_check(n: int, out: Path, seed: int = 670) -> int:
+    """A stratified random sample of released links (per repo and via) for manual checking."""
+    fixes = [f for f in load_fixes().values() if f["status"] == "released"]
+    strata = defaultdict(list)
+    for f in fixes:
+        strata[(f["issue"].split("#")[0], f.get("via") or "mainline")].append(f)
+    rng = random.Random(seed)
+    picked = []
+    # Round-robin over strata so small strata (backports, small repos) are represented.
+    pools = {k: rng.sample(v, len(v)) for k, v in sorted(strata.items())}
+    while len(picked) < n and any(pools.values()):
+        for k in list(pools):
+            if pools[k] and len(picked) < n:
+                picked.append(pools[k].pop())
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["issue_url", "fix_pr", "fixed_in", "fixed_in_mainline", "via", "merge_strategy"] + CHECK_FIELDS)
+        for f in picked:
+            repo, num = f["issue"].split("#")
+            w.writerow([f"https://github.com/{repo}/issues/{num}", f["fix_pr"], f["fixed_in"],
+                        f.get("fixed_in_mainline"), f.get("via"), f.get("merge_strategy")] + [""] * len(CHECK_FIELDS))
+    return len(picked)
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for a proportion k/n."""
+    if n == 0:
+        return (0.0, 0.0)
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return (round(c - h, 3), round(c + h, 3))
+
+
+def score_check(path: Path) -> dict:
+    """Accuracy of the filled-in manual check; '?' answers are counted but left out of accuracy."""
+    rows = list(csv.DictReader(open(path, encoding="utf-8")))
+    out = {"n_rows": len(rows)}
+    for field in ("pr_fixes_issue", "fixed_in_correct"):
+        ans = [r[field].strip().lower()[:1] for r in rows if r[field].strip()]
+        k, n = ans.count("y"), ans.count("y") + ans.count("n")
+        out[field] = {"checked": n, "correct": k, "accuracy": round(k / n, 3) if n else None,
+                      "wilson95": wilson(k, n), "cannot_tell": ans.count("?")}
+    by_via = defaultdict(lambda: [0, 0])
+    for r in rows:
+        a = r["fixed_in_correct"].strip().lower()[:1]
+        if a in ("y", "n"):
+            by_via[r["via"] or "none"][1] += 1
+            by_via[r["via"] or "none"][0] += a == "y"
+    out["fixed_in_correct_by_via"] = {k: {"correct": c, "checked": n} for k, (c, n) in by_via.items()}
+    return out
+
+
 def main(args) -> None:
+    out_dir = config.RUNS / "fixlink"
+    if args.score_check:
+        res = score_check(Path(args.score_check))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "manual_check_scores.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+        print(json.dumps(res, indent=1))
+        return
+    if args.sample_check:
+        n = sample_check(args.sample_check, out_dir / "manual_check.csv")
+        print(f"wrote {n} links to check to {out_dir / 'manual_check.csv'}")
+        return
+    if args.report:
+        c = coverage(load_fixes())
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "coverage.json").write_text(json.dumps(c, indent=1), encoding="utf-8")
+        md = render_coverage(c)
+        (out_dir / "coverage.md").write_text(md, encoding="utf-8")
+        print(md)
+        return
     # Looking up releases for every linked issue is slow, so these flags narrow the set of issues.
     only = None
     if args.duplicates_only or args.with_traceback:
@@ -173,3 +432,8 @@ def add_arguments(p) -> None:
                    help="only resolve originals in the duplicate test set (faster)")
     p.add_argument("--with-traceback", action="store_true",
                    help="resolve the test set's originals plus every issue that has a traceback")
+    p.add_argument("--report", action="store_true",
+                   help="write coverage of the existing fixes.jsonl to runs/fixlink/coverage.{md,json}")
+    p.add_argument("--sample-check", type=int, metavar="N",
+                   help="write N released links (stratified by repo and via) to runs/fixlink/manual_check.csv")
+    p.add_argument("--score-check", metavar="CSV", help="score a filled-in manual_check.csv")
