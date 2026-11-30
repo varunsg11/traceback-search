@@ -244,3 +244,29 @@ def format_hits(hits: list[Hit], qsegs: list[tbparse.Segment]) -> str:
         else:
             lines.append(f"    {NO_FIX}")
     return "\n".join(lines)
+
+
+# Per-ranker scores copied into the JSON output; tb_components is reported separately.
+_SCORE_KEYS = ("bm25_raw", "bm25_tb", "dense", "tbsim")
+
+
+def hits_json(hits: list[Hit], qsegs: list[tbparse.Segment]) -> dict:
+    """The same results as format_hits, as a JSON-ready dict (for `search --json` / `run --json`).
+
+    query.segments lists every parsed segment (oldest first, as Python prints chained exceptions)
+    with its library and stdlib frame keys; it is empty when no traceback was found.
+    fix is null when no pull request is linked; fixed_in is null when the release is unknown.
+    """
+    segments = [{"exc_type": s.exc_type or None, "message": s.message, "chained": s.chained,
+                 "frames": [f.key for f in s.matched_frames()]} for s in qsegs]
+    out = []
+    for h in hits:
+        fix = None
+        if h.fix:
+            fix = {"fix_pr": h.fix.get("fix_pr"), "status": h.fix.get("status"),
+                   "fixed_in": h.fix.get("fixed_in"), "summary": fix_summary(h.fix)}
+        out.append({"rank": h.rank, "id": h.id, "title": h.title, "url": h.url, "state": h.state,
+                    "state_reason": h.state_reason, "score": h.score,
+                    "scores": {k: h.components[k] for k in _SCORE_KEYS if k in h.components},
+                    "traceback_match": h.components.get("tb_components"), "fix": fix})
+    return {"query": {"has_traceback": bool(qsegs), "segments": segments}, "hits": out}

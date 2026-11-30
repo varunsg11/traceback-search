@@ -3,17 +3,20 @@
   tbsearch search [file]        search for a traceback read from a file or stdin
   tbsearch run -- <command>     run a command; if it crashes with a Python traceback, search for it
   tbsearch serve                web page (see web.py)
+
+search and run take --json to print the results as JSON (rank.hits_json) instead of text.
 """
 # Written with help from Claude (AI assistant).
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from . import tbparse
-from .rank import Searcher, format_hits
+from .rank import Searcher, format_hits, hits_json
 
 
 # `tbsearch search [file]`: read a traceback, rank the corpus, print the fused top k.
@@ -21,7 +24,10 @@ def cmd_search(args) -> None:
     text = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
     searcher = Searcher(args.index, use_dense=not args.no_dense)
     hits, qsegs = searcher.search(text, args.k)
-    print(format_hits(hits, qsegs))
+    if args.json:
+        print(json.dumps(hits_json(hits, qsegs), indent=2, ensure_ascii=False))
+    else:
+        print(format_hits(hits, qsegs))
 
 
 def cmd_run(args) -> None:
@@ -46,11 +52,17 @@ def cmd_run(args) -> None:
     text = "".join(captured)
     # Search only when the command failed and printed a Python traceback.
     if code != 0 and tbparse.has_traceback(text):
-        print("\n" + "=" * 70 + "\nThe command crashed. Searching for matching bug reports...\n",
-              file=sys.stderr)
+        if not args.json:
+            print("\n" + "=" * 70 + "\nThe command crashed. Searching for matching bug reports...\n",
+                  file=sys.stderr)
         searcher = Searcher(args.index, use_dense=not args.no_dense)
         hits, qsegs = searcher.search(text, args.k)
-        print(format_hits(hits, qsegs), file=sys.stderr)
+        # stdout stays the command's own output, so the results go to stderr in both modes; with
+        # --json they are one line after the traceback, which a caller can take as the last line.
+        if args.json:
+            print(json.dumps(hits_json(hits, qsegs), ensure_ascii=False), file=sys.stderr)
+        else:
+            print(format_hits(hits, qsegs), file=sys.stderr)
     # Exit with the command's own status, so callers see the original result.
     sys.exit(code)
 

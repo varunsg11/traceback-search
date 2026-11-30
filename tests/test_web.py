@@ -99,3 +99,49 @@ def test_http(web):
     r = client.post("/api/search", json={"text": _tb("agg", "ValueError", "No objects"), "k": 2})
     assert r.status_code == 200 and r.json()["methods"]["rrf"][0] == "o/r#3"
     assert client.post("/api/search", json={"k": 2}).status_code == 422
+
+
+def _cli():
+    import tbsearch.app as app
+    import tbsearch.cli as cli
+
+    importlib.reload(app)
+    importlib.reload(cli)
+    return cli
+
+
+def test_search_json_and_default_text(web, tmp_path, capsys):
+    cli = _cli()
+    q = tmp_path / "q.txt"
+    q.write_text(_tb("__getitem__", "KeyError", "'col'"), encoding="utf-8")
+
+    # Without --json the text output is unchanged.
+    cli.main(["search", str(q), "--index", "t", "--no-dense", "-k", "2"])
+    assert capsys.readouterr().out.startswith("Parsed: KeyError: 'col'")
+
+    cli.main(["search", str(q), "--index", "t", "--no-dense", "-k", "2", "--json"])
+    r = json.loads(capsys.readouterr().out)
+    assert r["query"]["has_traceback"]
+    assert r["query"]["segments"] == [{"exc_type": "KeyError", "message": "'col'", "chained": None,
+                                       "frames": ["pandas.core.frame:__getitem__"]}]
+    assert [h["rank"] for h in r["hits"]] == [1, 2]
+    top = r["hits"][0]
+    assert top["id"] == "o/r#1" and top["url"] == "https://github.com/o/r/issues/1"
+    assert set(top["scores"]) == {"bm25_raw", "bm25_tb", "tbsim"}
+    assert top["traceback_match"]["score"] > 0
+    assert top["fix"]["fix_pr"].endswith("/pull/100") and top["fix"]["fixed_in"] is None
+    assert top["fix"]["summary"] == "fix PR found, release unknown"
+    assert all(h["fix"] is None for h in r["hits"] if h["id"] != "o/r#1")
+
+
+def test_run_json_goes_to_stderr(web, tmp_path, capsys):
+    cli = _cli()
+    script = tmp_path / "crash.py"
+    script.write_text("print('hello')\nraise KeyError('col')\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as e:
+        cli.main(["run", "--index", "t", "--no-dense", "-k", "1", "--json", "--", str(script)])
+    assert e.value.code == 1
+    err = capsys.readouterr().err
+    assert "Searching for matching bug reports" not in err
+    r = json.loads(err.strip().splitlines()[-1])
+    assert r["query"]["segments"][-1]["exc_type"] == "KeyError" and len(r["hits"]) == 1

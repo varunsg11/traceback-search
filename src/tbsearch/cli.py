@@ -39,10 +39,13 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("search", help="search for a traceback from a file or stdin")
     p.add_argument("file", nargs="?", help="file with the traceback (default: stdin)")
     app.add_common(p)
+    p.add_argument("--json", action="store_true", help="print the results as JSON instead of text")
     p.set_defaults(func=app.cmd_search)
 
     p = sub.add_parser("run", help="run a command and search for its traceback if it crashes")
     app.add_common(p)
+    p.add_argument("--json", action="store_true",
+                   help="print the results as one JSON line on stderr instead of text")
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- python script.py [args]")
     p.set_defaults(func=app.cmd_run)
 
