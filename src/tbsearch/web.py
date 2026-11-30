@@ -18,7 +18,7 @@ from pathlib import Path
 from . import config, tbparse
 from .corpus import read_jsonl
 from .rank import Searcher
-from .similarity import frame_keys, segment_similarity
+from .similarity import SegFeatures, features_similarity, frame_keys
 
 STATIC = Path(__file__).parent / "static"
 # Order shown in the page; "rrf" is the fused ranking, "bm25_raw" the keyword baseline.
@@ -34,13 +34,18 @@ def _segment_view(seg: tbparse.Segment) -> dict:
                         "path": f.path, "lineno": f.lineno} for f in seg.frames]}
 
 
-def _best_match(searcher: Searcher, qsegs: list[tbparse.Segment], doc: int) -> dict | None:
-    """The candidate segment that scores highest against the query, with its shared frames."""
-    idf = searcher.idf["normalized" if searcher.params.normalized else "raw"]
+def _best_match(searcher: Searcher, qsegs: list[tbparse.Segment], doc: int,
+                qfeats: list[SegFeatures] | None = None) -> dict | None:
+    """The candidate segment that scores highest against the query, with its shared frames.
+
+    qfeats: the query's similarity features, when the caller already computed them."""
+    p = searcher.params
+    if qfeats is None:
+        qfeats = searcher.query_features(qsegs, p)
     best, best_score = None, -1.0
-    for q in qsegs:
-        for d in searcher.segments[doc]:
-            s = segment_similarity(q, d, idf, searcher.params)["score"]
+    for q, qf in zip(qsegs, qfeats):
+        for d, df in zip(searcher.segments[doc], searcher.doc_features(doc, p)):
+            s = features_similarity(qf, df, p)["score"]
             if s > best_score:
                 best, best_score = (q, d), s
     if best is None:
@@ -84,6 +89,7 @@ def search_payload(searcher: Searcher, text: str, k: int = 10, exclude_id: str |
     # hit sits in the other rankers.
     ranks = {m: {d: r for r, d in enumerate(ids[m], start=1)} for m in methods}
     known = (relevance or {}).get(exclude_id or "", set())
+    qfeats = searcher.query_features(qsegs, searcher.params) if qsegs else None
     # One entry per issue that appears in any ranker's top k.
     hits = {}
     for d in sorted({d for top in methods.values() for d in top}):
@@ -96,7 +102,7 @@ def search_payload(searcher: Searcher, text: str, k: int = 10, exclude_id: str |
             "ranks": {m: ranks[m][d] for m in methods if d in ranks[m]},
             "tb": {key: round(det["tb_components"][key], 4)
                    for key in ("score", "frames", "type", "message")} if "tb_components" in det else None,
-            "match": _best_match(searcher, qsegs, d) if qsegs and searcher.segments[d] else None,
+            "match": _best_match(searcher, qsegs, d, qfeats) if qsegs and searcher.segments[d] else None,
             "fix": {"status": fix["status"], "fixed_in": fix.get("fixed_in"), "fix_pr": fix["fix_pr"],
                     "prs": [{"repo": p["repo"], "pr": p["pr"], "url": p["url"],
                              "merged_at": p.get("merged_at")} for p in fix["prs"]]} if fix else None,
