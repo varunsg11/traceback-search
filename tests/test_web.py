@@ -145,3 +145,45 @@ def test_run_json_goes_to_stderr(web, tmp_path, capsys):
     assert "Searching for matching bug reports" not in err
     r = json.loads(err.strip().splitlines()[-1])
     assert r["query"]["segments"][-1]["exc_type"] == "KeyError" and len(r["hits"]) == 1
+
+
+def test_search_method_matches_page_rankings(web, tmp_path, capsys):
+    web_mod, searcher = web
+    cli = _cli()
+    text = _tb("__getitem__", "KeyError", "'col'")
+    q = tmp_path / "q.txt"
+    q.write_text(text, encoding="utf-8")
+    page = web_mod.search_payload(searcher, text, 3)["methods"]
+
+    for method in ("bm25_raw", "bm25_tb", "tbsim", "rrf"):
+        cli.main(["search", str(q), "--index", "t", "--no-dense", "-k", "3", "--json",
+                  "--method", method])
+        r = json.loads(capsys.readouterr().out)
+        assert r["method"] == method and [h["id"] for h in r["hits"]] == page[method]
+
+    # Each ranker's own score is reported, and the text output names the ranker.
+    hits, _ = searcher.search(text, 3, "bm25_raw")
+    assert [h.score for h in hits] == [h.components["bm25_raw"] for h in hits]
+    cli.main(["search", str(q), "--index", "t", "--no-dense", "-k", "1", "--method", "tbsim"])
+    assert "Ranker: tbsim" in capsys.readouterr().out
+    cli.main(["search", str(q), "--index", "t", "--no-dense", "-k", "1"])
+    assert "Ranker:" not in capsys.readouterr().out  # default output unchanged
+
+    with pytest.raises(ValueError):
+        searcher.search(text, 3, "nope")
+
+
+def test_method_not_available(web, tmp_path, capsys):
+    cli = _cli()
+    q = tmp_path / "plain.txt"
+    q.write_text("rotate axis labels", encoding="utf-8")  # no traceback, so tbsim does not run
+    with pytest.raises(SystemExit) as e:
+        cli.main(["search", str(q), "--index", "t", "--no-dense", "--method", "tbsim"])
+    assert "not available" in str(e.value.code) and "bm25_raw, rrf" in str(e.value.code)
+
+    # run still exits with the command's own status when the ranker is missing.
+    script = tmp_path / "crash.py"
+    script.write_text("raise KeyError('col')\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as e:
+        cli.main(["run", "--index", "t", "--no-dense", "--method", "dense", "--", str(script)])
+    assert e.value.code == 1 and "ranker 'dense' is not available" in capsys.readouterr().err

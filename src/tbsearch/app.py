@@ -4,7 +4,8 @@
   tbsearch run -- <command>     run a command; if it crashes with a Python traceback, search for it
   tbsearch serve                web page (see web.py)
 
-search and run take --json to print the results as JSON (rank.hits_json) instead of text.
+search and run take --json to print the results as JSON (rank.hits_json) instead of text, and
+--method to show one ranker (bm25_raw, bm25_tb, dense, tbsim) instead of the fused ranking (rrf).
 """
 # Written with help from Claude (AI assistant).
 from __future__ import annotations
@@ -16,18 +17,21 @@ import sys
 from pathlib import Path
 
 from . import tbparse
-from .rank import Searcher, format_hits, hits_json
+from .rank import METHODS, Searcher, format_hits, hits_json
 
 
 # `tbsearch search [file]`: read a traceback, rank the corpus, print the fused top k.
 def cmd_search(args) -> None:
     text = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
     searcher = Searcher(args.index, use_dense=not args.no_dense)
-    hits, qsegs = searcher.search(text, args.k)
+    try:
+        hits, qsegs = searcher.search(text, args.k, args.method)
+    except ValueError as e:  # the chosen ranker did not run (e.g. tbsim on a query with no traceback)
+        raise SystemExit(f"tbsearch: {e}")
     if args.json:
-        print(json.dumps(hits_json(hits, qsegs), indent=2, ensure_ascii=False))
+        print(json.dumps(hits_json(hits, qsegs, args.method), indent=2, ensure_ascii=False))
     else:
-        print(format_hits(hits, qsegs))
+        print(format_hits(hits, qsegs, args.method))
 
 
 def cmd_run(args) -> None:
@@ -56,13 +60,18 @@ def cmd_run(args) -> None:
             print("\n" + "=" * 70 + "\nThe command crashed. Searching for matching bug reports...\n",
                   file=sys.stderr)
         searcher = Searcher(args.index, use_dense=not args.no_dense)
-        hits, qsegs = searcher.search(text, args.k)
+        try:
+            hits, qsegs = searcher.search(text, args.k, args.method)
+        except ValueError as e:
+            # Report it but keep the command's own exit status below.
+            print(f"tbsearch: {e}", file=sys.stderr)
+            sys.exit(code)
         # stdout stays the command's own output, so the results go to stderr in both modes; with
         # --json they are one line after the traceback, which a caller can take as the last line.
         if args.json:
-            print(json.dumps(hits_json(hits, qsegs), ensure_ascii=False), file=sys.stderr)
+            print(json.dumps(hits_json(hits, qsegs, args.method), ensure_ascii=False), file=sys.stderr)
         else:
-            print(format_hits(hits, qsegs), file=sys.stderr)
+            print(format_hits(hits, qsegs, args.method), file=sys.stderr)
     # Exit with the command's own status, so callers see the original result.
     sys.exit(code)
 
@@ -72,3 +81,9 @@ def add_common(p) -> None:
     p.add_argument("--index", default="default", help="index folder name under indexes/")
     p.add_argument("-k", type=int, default=10, help="number of results to show")
     p.add_argument("--no-dense", action="store_true", help="ignore dense embeddings")
+
+
+# --method for search and run (serve shows every ranker on the page).
+def add_method(p) -> None:
+    p.add_argument("--method", choices=METHODS, default="rrf",
+                   help="ranker to show (default: rrf, the fused ranking)")

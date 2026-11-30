@@ -6,7 +6,7 @@ For a query (a pasted traceback, optionally with surrounding text):
    (similarity.features_traceback_similarity, on per-segment features cached in the Searcher);
 3. fusion: reciprocal rank fusion (Cormack et al. 2009) of the available rankings.
 Searcher.rankings() returns every ranking (for evaluation and ablations);
-Searcher.search() returns the fused top-k with metadata and fix information.
+Searcher.search() returns the fused top-k (or one ranker's top-k) with metadata and fix information.
 """
 # Written with help from Claude (AI assistant).
 from __future__ import annotations
@@ -45,7 +45,8 @@ def rrf(rankings: list[list[int]], k: int = RRF_K) -> list[tuple[int, float]]:
 
 @dataclass
 class Hit:
-    """One search result as shown to the user (rank is 1-based; score is the fused RRF score)."""
+    """One search result as shown to the user (rank is 1-based; score is the fused RRF score, or the
+    chosen ranker's own score when search() is called with another method)."""
 
     rank: int
     id: str
@@ -57,6 +58,10 @@ class Hit:
     # components: each ranker's score and the parts of the traceback similarity, to explain the hit.
     components: dict = field(default_factory=dict)
     fix: dict | None = None
+
+
+# Rankers a caller can ask search() for, in the order the page lists them; "rrf" is the fusion.
+METHODS = ("bm25_raw", "bm25_tb", "dense", "tbsim", "rrf")
 
 
 class Searcher:
@@ -194,14 +199,28 @@ class Searcher:
                                                       if m in ids])]
         return ids, details
 
-    def search(self, text: str, k: int = 10) -> tuple[list[Hit], list[tbparse.Segment]]:
-        """Fused top-k hits for a pasted query, plus the parsed query segments (for display)."""
+    def search(self, text: str, k: int = 10,
+               method: str = "rrf") -> tuple[list[Hit], list[tbparse.Segment]]:
+        """Top-k hits for a pasted query, plus the parsed query segments (for display).
+
+        method: "rrf" (fused, the default) or one ranker from METHODS. bm25_tb and tbsim need a
+        traceback in the query and dense needs an index with embeddings; asking for a ranker that
+        did not run raises ValueError naming the ones that did."""
+        if method not in METHODS:
+            raise ValueError(f"unknown ranker {method!r} (choose from {', '.join(METHODS)})")
         qsegs = self.parse_query(text)
         ids, details = self.rankings(text, qsegs=qsegs)
-        # The same fusion as ids["rrf"], kept with scores and cut to k for display.
-        fused = rrf([ids[m] for m in ("bm25_raw", "bm25_tb", "dense", "tbsim") if m in ids])[:k]
+        if method == "rrf":
+            # The same fusion as ids["rrf"], kept with scores and cut to k for display.
+            top = rrf([ids[m] for m in ("bm25_raw", "bm25_tb", "dense", "tbsim") if m in ids])[:k]
+        elif method in ids:
+            top = [(d, details[d][method]) for d in ids[method][:k]]
+        else:
+            ran = [m for m in METHODS if m in ids]
+            raise ValueError(f"ranker {method!r} is not available for this query/index "
+                             f"(available: {', '.join(ran)})")
         hits = []
-        for rank, (d, score) in enumerate(fused, start=1):
+        for rank, (d, score) in enumerate(top, start=1):
             m = self.meta[d]
             hits.append(Hit(rank, m["id"], m["title"], m["url"], m["state"], m.get("state_reason"),
                             score, details.get(d, {}), self.fixes.get(m["id"])))
@@ -220,7 +239,7 @@ def fix_summary(fix: dict) -> str:
     return "fix PR found, release unknown"
 
 
-def format_hits(hits: list[Hit], qsegs: list[tbparse.Segment]) -> str:
+def format_hits(hits: list[Hit], qsegs: list[tbparse.Segment], method: str = "rrf") -> str:
     lines = []
     # First show how the query was read: the last segment's exception and the three frames nearest it.
     if qsegs:
@@ -231,6 +250,8 @@ def format_hits(hits: list[Hit], qsegs: list[tbparse.Segment]) -> str:
             lines.append("  last library frames: " + " -> ".join(frames))
     else:
         lines.append("No Python traceback found in the input; searching the text only.")
+    if method != "rrf":  # the fused default prints no ranker line, as before
+        lines.append(f"Ranker: {method}")
     for h in hits:
         state = h.state if not h.state_reason else f"{h.state}, {h.state_reason}"
         lines.append(f"{h.rank:>2}. {h.id}  [{state}]  {h.title[:90]}")
@@ -250,7 +271,7 @@ def format_hits(hits: list[Hit], qsegs: list[tbparse.Segment]) -> str:
 _SCORE_KEYS = ("bm25_raw", "bm25_tb", "dense", "tbsim")
 
 
-def hits_json(hits: list[Hit], qsegs: list[tbparse.Segment]) -> dict:
+def hits_json(hits: list[Hit], qsegs: list[tbparse.Segment], method: str = "rrf") -> dict:
     """The same results as format_hits, as a JSON-ready dict (for `search --json` / `run --json`).
 
     query.segments lists every parsed segment (oldest first, as Python prints chained exceptions)
@@ -269,4 +290,5 @@ def hits_json(hits: list[Hit], qsegs: list[tbparse.Segment]) -> dict:
                     "state_reason": h.state_reason, "score": h.score,
                     "scores": {k: h.components[k] for k in _SCORE_KEYS if k in h.components},
                     "traceback_match": h.components.get("tb_components"), "fix": fix})
-    return {"query": {"has_traceback": bool(qsegs), "segments": segments}, "hits": out}
+    return {"query": {"has_traceback": bool(qsegs), "segments": segments}, "method": method,
+            "hits": out}
