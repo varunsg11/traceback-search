@@ -27,6 +27,52 @@ issue to its fix and release. The full proposal is in
 | 5. Evaluate on duplicate pairs | `tbsearch evaluate` | `evaluate.py`, `metrics.py` | `runs/<name>/report.md`, `metrics.json` |
 | 6. Use it | `tbsearch search`, `run`, `serve` | `rank.py`, `similarity.py`, `app.py`, `web.py` | results in the terminal or browser |
 
+### Architecture
+The offline steps (top) are run once and write files; the query path (bottom) loads the index once and answers
+each pasted traceback.
+
+```mermaid
+flowchart TB
+    subgraph offline["Offline: build the corpus and indexes"]
+        direction LR
+        GH[("GitHub REST API")] -->|"cursor pagination,<br/>rate-limit backoff"| CRAWL["crawl<br/>crawl.py, github.py"]
+        CRAWL --> RAW[("data/raw/owner__repo/<br/>issues, comments, pulls .jsonl")]
+        RAW --> BUILD["build<br/>corpus.py, tbparse.py<br/>parse + normalize tracebacks,<br/>find duplicate pairs"]
+        BUILD --> PROC[("data/processed/<br/>issues.jsonl, duplicates.jsonl,<br/>known_packages.json, stats.json")]
+        RAW --> FIX["fixlink<br/>fixlink.py<br/>closing PR, merge commit,<br/>first release tag, backports"]
+        CLONE[("treeless git clones<br/>data/clones/")] --> FIX
+        FIX --> FIXES[("data/processed/fixes.jsonl")]
+        PROC --> INDEX["index<br/>index.py, bm25.py"]
+        INDEX --> IDX[("indexes/name/<br/>bm25_raw, bm25_tb, dense.npy,<br/>segments.pkl, idf.json, meta.jsonl")]
+        IDX --> EVAL["evaluate<br/>evaluate.py, metrics.py<br/>family split, tuning, ablations,<br/>LambdaMART, Wilcoxon"]
+        PROC --> EVAL
+        EVAL --> RUNS[("runs/name/<br/>metrics.json, per_query.jsonl, report.md")]
+    end
+
+    subgraph online["Query time: Searcher in rank.py"]
+        direction LR
+        Q["pasted traceback<br/>web page, search, run"] --> PARSE["parse + normalize<br/>tbparse.py"]
+        Q --> B1["BM25 on raw words"]
+        PARSE --> B2["BM25 on traceback tokens"]
+        Q --> D1["E5 dense, optional"]
+        B1 --> POOL["candidate pool<br/>top 100 of each, union"]
+        B2 --> POOL
+        D1 --> POOL
+        POOL --> TS["traceback similarity<br/>similarity.py<br/>position x IDF frame weights,<br/>weighted alignment, type, message"]
+        B1 --> RRF["reciprocal rank fusion"]
+        B2 --> RRF
+        D1 --> RRF
+        TS --> RRF
+        RRF --> OUT["ranked issues<br/>+ fix PR + fixed-in release"]
+    end
+
+    IDX -.->|"loaded once"| POOL
+    FIXES -.-> OUT
+    RUNS -.->|"tuned weights, numbers panel"| WEB["serve: web.py + static/index.html<br/>/api/info, /api/examples, /api/search"]
+    OUT --> WEB
+    OUT --> CLI["search / run: app.py"]
+```
+
 How the ranking works:
 1. **Parsing** (`tbparse.py`) reads CPython and IPython/Jupyter tracebacks, including chained exceptions, Windows
    paths, quoted replies and ANSI colour codes. Each frame becomes `module:function` (for example
@@ -165,17 +211,3 @@ queries, 36 dev, 117 duplicate families with none in both splits, only issues fi
   2,938 released, 47 unreleased, 37 unknown; 623 ship earlier through a backport. Link accuracy waits on the manual
   check (`runs/fixlink/manual_check.csv`).
 
-## Status
-- [x] Proposal (Oct 17)
-- [x] M1: Core 4 crawled (pandas, numpy, scikit-learn, transformers): 75,050 issues, 10,899 with a traceback,
-  121 duplicate pairs
-- [x] M2: BM25, dense (e5-small-v2 on a laptop) and traceback similarity evaluated end to end; demo page
-- [x] M3: fusion, LambdaMART, ablations, fix linking
-- [x] Leak-resistant evaluation and backport-aware fix linking (after the proposal feedback, Nov 28)
-- [ ] Manual check of 50 fix links
-- [ ] Not done: GitHub-search baseline, user study
-- [ ] Presentation with live demo (Nov 30), final report (Dec 5)
-
-## AI use
-Per the course policy, every file an AI assistant helped write says so in a comment at the top. The code, tests,
-proposal and notes were drafted with help from Claude (AI assistant). Every cited claim was checked against its source.

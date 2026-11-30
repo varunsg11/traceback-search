@@ -96,26 +96,34 @@ def weighted_edit_similarity(a: list[str], wa: np.ndarray, b: list[str], wb: np.
     total = sum(wa_l) + sum(wb_l)
     if total == 0 or not set(a) & set(b):
         return 0.0  # no shared frame: the cheapest edit deletes and inserts everything
+    return _edit_dp(a, wa_l, b, wb_l, total)
+
+
+def _edit_dp(a: list[str], wa_l: list[float], b: list[str], wb_l: list[float], total: float) -> float:
     # Edit-distance dynamic program that keeps only the previous row. After row i, prev[j] is the
     # cheapest cost of turning the first i frames of a into the first j frames of b.
-    m = len(b)
-    prev = [0.0] * (m + 1)
     # Row 0: turning no frames into b[:j] means inserting each of those frames.
-    for j in range(1, m + 1):
-        prev[j] = prev[j - 1] + wb_l[j - 1]
-    for i in range(1, len(a) + 1):
-        ai, wai = a[i - 1], wa_l[i - 1]
-        cur = [prev[0] + wai] + [0.0] * m
-        for j in range(1, m + 1):
-            wbj = wb_l[j - 1]
+    prev = [0.0]
+    for wbj in wb_l:
+        prev.append(prev[-1] + wbj)
+    for ai, wai in zip(a, wa_l):
+        # left = cur[j - 1], diag = prev[j - 1], up = prev[j]. Iterating with zip instead of
+        # indexing is about twice as fast in CPython; the arithmetic is the same, so the result is
+        # bit-for-bit the same.
+        left = diag = prev[0]
+        left += wai
+        cur = [left]
+        for bj, wbj, up in zip(b, wb_l, prev[1:]):
             # Same frame: pay only the weight difference. Different frames: pay both weights.
-            sub = prev[j - 1] + (abs(wai - wbj) if ai == b[j - 1] else wai + wbj)
-            dele = prev[j] + wai
-            ins = cur[j - 1] + wbj
+            sub = diag + (abs(wai - wbj) if ai == bj else wai + wbj)
+            dele = up + wai
+            ins = left + wbj
             # The cheapest of the three moves.
-            cur[j] = sub if sub < dele and sub < ins else (dele if dele < ins else ins)
+            left = sub if sub < dele and sub < ins else (dele if dele < ins else ins)
+            cur.append(left)
+            diag = up
         prev = cur
-    return max(0.0, 1.0 - prev[m] / total)
+    return max(0.0, 1.0 - prev[-1] / total)
 
 
 def weighted_set_similarity(a: list[str], wa: np.ndarray, b: list[str], wb: np.ndarray) -> float:
@@ -132,12 +140,42 @@ def weighted_set_similarity(a: list[str], wa: np.ndarray, b: list[str], wb: np.n
     return num / den if den else 0.0
 
 
-def segment_similarity(q: Segment, d: Segment, idf: FrameIDF | None, p: SimParams) -> dict:
-    qa, da = frame_keys(q, p.normalized), frame_keys(d, p.normalized)
-    wq, wd = frame_weights(qa, idf, p), frame_weights(da, idf, p)
+class SegFeatures:
+    """What segment_similarity needs from one segment, computed once.
+
+    Keys, weights and message words depend only on the segment, the IDF table and
+    (normalized, weighting, alpha), not on the other segment, so rank.Searcher caches them per
+    indexed segment and computes the query's once per query instead of once per candidate pair.
+    """
+
+    __slots__ = ("keys", "weights", "wlist", "wsum", "keyset", "msg", "exc_type", "exc_short")
+
+    def __init__(self, seg: Segment, idf: FrameIDF | None, p: SimParams):
+        self.keys = frame_keys(seg, p.normalized)
+        self.weights = frame_weights(self.keys, idf, p)
+        self.wlist = [float(x) for x in self.weights]
+        self.wsum = sum(self.wlist)
+        self.keyset = set(self.keys)
+        self.msg = set(message_tokens(seg.message, p.normalized))
+        self.exc_type, self.exc_short = seg.exc_type, seg.exc_short
+
+
+# The SimParams fields that SegFeatures depends on (see feature_key).
+def feature_key(p: SimParams) -> tuple:
+    return (p.normalized, p.weighting, p.alpha)
+
+
+def features_similarity(q: SegFeatures, d: SegFeatures, p: SimParams) -> dict:
+    """segment_similarity on precomputed features (the same numbers, bit for bit)."""
+    qa, da = q.keys, d.keys
     if qa and da:
-        fn = weighted_edit_similarity if p.match == "align" else weighted_set_similarity
-        frames = fn(qa, wq, da, wd)
+        if p.match == "align":
+            # Same checks and arithmetic as weighted_edit_similarity, without rebuilding the lists.
+            total = q.wsum + d.wsum
+            frames = 0.0 if total == 0 or q.keyset.isdisjoint(d.keyset) else \
+                _edit_dp(qa, q.wlist, da, d.wlist, total)
+        else:
+            frames = weighted_set_similarity(qa, q.weights, da, d.weights)
     else:
         frames = 0.0
     # Exception type: 1.0 for the same full name, 0.8 when only the short name matches
@@ -147,22 +185,31 @@ def segment_similarity(q: Segment, d: Segment, idf: FrameIDF | None, p: SimParam
     else:
         typ = 0.0
     # Message: Jaccard overlap of the normalized message words.
-    mq = set(message_tokens(q.message, p.normalized))
-    md = set(message_tokens(d.message, p.normalized))
+    mq, md = q.msg, d.msg
     msg = len(mq & md) / len(mq | md) if (mq or md) else 0.0
-    score = p.w_frames * frames + p.w_type * typ + p.w_message * msg
+    score =p.w_frames * frames + p.w_type * typ + p.w_message * msg
     return {"score": score, "frames": frames, "type": typ, "message": msg}
+
+
+def segment_similarity(q: Segment, d: Segment, idf: FrameIDF | None, p: SimParams) -> dict:
+    return features_similarity(SegFeatures(q, idf, p), SegFeatures(d, idf, p), p)
+
+
+def features_traceback_similarity(qf: list[SegFeatures], df: list[SegFeatures], p: SimParams) -> dict:
+    """traceback_similarity on precomputed features."""
+    best = {"score": 0.0, "frames": 0.0, "type": 0.0, "message": 0.0}
+    # Chained exceptions give several segments; the best-matching pair decides the score.
+    for q in qf:
+        for d in df:
+            s = features_similarity(q, d, p)
+            if s["score"] > best["score"]:
+                best = s
+    return best
 
 
 def traceback_similarity(qsegs: list[Segment], dsegs: list[Segment], idf: FrameIDF | None,
                          p: SimParams | None = None) -> dict:
     """Best segment pair between a query and a candidate."""
     p = p or SimParams()
-    best = {"score": 0.0, "frames": 0.0, "type": 0.0, "message": 0.0}
-    # Chained exceptions give several segments; the best-matching pair decides the score.
-    for q in qsegs:
-        for d in dsegs:
-            s = segment_similarity(q, d, idf, p)
-            if s["score"] > best["score"]:
-                best = s
-    return best
+    return features_traceback_similarity([SegFeatures(q, idf, p) for q in qsegs],
+                                         [SegFeatures(d, idf, p) for d in dsegs], p)

@@ -2,7 +2,8 @@
 
 For a query (a pasted traceback, optionally with surrounding text):
 1. candidates: top-N from BM25 on raw words, BM25 on traceback tokens and (if built) E5;
-2. tbsim: every candidate that has a traceback is rescored with traceback_similarity();
+2. tbsim: every candidate that has a traceback is rescored by traceback similarity
+   (similarity.features_traceback_similarity, on per-segment features cached in the Searcher);
 3. fusion: reciprocal rank fusion (Cormack et al. 2009) of the available rankings.
 Searcher.rankings() returns every ranking (for evaluation and ablations);
 Searcher.search() returns the fused top-k with metadata and fix information.
@@ -20,7 +21,7 @@ import numpy as np
 from . import config, tbparse
 from .bm25 import BM25, as_index, tokenize
 from .fixlink import load_fixes
-from .similarity import FrameIDF, SimParams, traceback_similarity
+from .similarity import FrameIDF, SegFeatures, SimParams, feature_key, features_traceback_similarity
 
 # k = 60 as in Cormack et al. (2009); a larger k flattens the gap between top ranks.
 RRF_K = 60
@@ -91,6 +92,24 @@ class Searcher:
         self.n_candidates = n_candidates
         self.params = params or SimParams()
         self.fixes = load_fixes()
+        # feature_key(params) -> {row: [SegFeatures per segment]}, filled lazily. Tuning tries three
+        # alphas and the ablations two more settings, so this holds at most a handful of tables.
+        self._feats: dict[tuple, dict[int, list[SegFeatures]]] = {}
+        # E5 query vectors by encoded text. Tuning runs the same dev queries once per grid setting.
+        self._qvecs: dict[str, np.ndarray] = {}
+
+    def doc_features(self, row: int, params: SimParams) -> list[SegFeatures]:
+        """Similarity features of one indexed issue's segments (cached)."""
+        table = self._feats.setdefault(feature_key(params), {})
+        feats = table.get(row)
+        if feats is None:
+            idf = self.idf["normalized" if params.normalized else "raw"]
+            feats = table[row] = [SegFeatures(s, idf, params) for s in self.segments[row]]
+        return feats
+
+    def query_features(self, qsegs: list[tbparse.Segment], params: SimParams) -> list[SegFeatures]:
+        idf = self.idf["normalized" if params.normalized else "raw"]
+        return [SegFeatures(s, idf, params) for s in qsegs]
 
     # --- query side ---------------------------------------------------------------------
     def parse_query(self, text: str) -> list[tbparse.Segment]:
@@ -104,20 +123,26 @@ class Searcher:
 
             self._model = SentenceTransformer(self._model_name, device=self._device)
         # E5 expects "query: " before queries and "passage: " before documents (see index.py).
-        q = self._model.encode(["query: " + text[:2000]], normalize_embeddings=True,
-                               convert_to_numpy=True)[0]
-        # Both sides are L2-normalized, so the dot product is the cosine similarity.
-        return self.dense @ q.astype(np.float32)
+        key = "query: " + text[:2000]
+        q = self._qvecs.get(key)
+        if q is None:
+            q = self._model.encode([key], normalize_embeddings=True, convert_to_numpy=True)[0]
+            q = q.astype(np.float32)
+            if len(self._qvecs) >= 4096:  # bound memory in a long-running server
+                self._qvecs.clear()
+            self._qvecs[key] = q
+        # Both sides are L2-normalized, so the dot product is the cosine similarity. A new array
+        # each call, because rankings() writes -inf into it for excluded rows.
+        return self.dense @ q
 
     def _tbsim(self, qsegs, cands, params: SimParams) -> list[tuple[int, float, dict]]:
         # Only candidates that have a traceback and score above 0 enter the tbsim ranking.
-        idf = self.idf["normalized" if params.normalized else "raw"]
+        qf = self.query_features(qsegs, params)
         out = []
         for c in cands:
-            dsegs = self.segments[c]
-            if not dsegs:
+            if not self.segments[c]:
                 continue
-            s = traceback_similarity(qsegs, dsegs, idf, params)
+            s = features_traceback_similarity(qf, self.doc_features(c, params), params)
             if s["score"] > 0:
                 out.append((c, s["score"], s))
         out.sort(key=lambda x: (-x[1], x[0]))

@@ -96,6 +96,12 @@ class BM25:
         nz = np.flatnonzero(s > 0)
         if len(nz) == 0:
             return []
+        if 0 < k < len(nz):
+            # Keep only documents scoring at least the k-th best score, then sort those. They stay in
+            # index order, so the stable sort gives exactly the full sort's first k, ties included.
+            vals = s[nz]
+            kth = np.partition(vals, len(vals) - k)[len(vals) - k]
+            nz = nz[vals >= kth]
         top = nz[np.argsort(-s[nz], kind="stable")[:k]]
         return [(int(i), float(s[i])) for i in top]
 
