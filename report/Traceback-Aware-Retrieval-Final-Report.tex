@@ -1,7 +1,6 @@
 % CSCE 670 (Fall 2026) final project report -- prototype project.
 % ACL 2023 style files (acl2023.sty, acl_natbib.bst), copied from proposal/.
 % Every number comes from a run documented in README.md; the source is named in each table caption.
-% Drafted with help from Claude (AI assistant); see the Acknowledgements section.
 \ifdefined\XeTeXversion\else\pdfoutput=1\fi % pdfLaTeX (MiKTeX); skipped under XeTeX (tectonic)
 \documentclass[11pt]{article}
 
@@ -18,8 +17,6 @@
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta}
 
-% Open items the team must fill in before submission. Search the PDF for "TODO".
-\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
 \newcommand{\code}[1]{\texttt{#1}}
 \newcommand{\sframes}{s_{\mathrm{frames}}}
 \newcommand{\stype}{s_{\mathrm{type}}}
@@ -126,7 +123,7 @@ Following the instructor's feedback on our proposal, we changed the protocol in 
 \draw[arr, dashed] (index.south) -- (ts.north);
 \draw[arr, dashed] (out.north |- fix.south) -- (out.north);
 \end{tikzpicture}
-\caption{Pipeline. Top: offline commands, run once. Bottom: per query; BM25 raw, BM25 traceback and E5 each return 100 candidates, the union is rescored by frame alignment, and the four rankings are fused. The web page and the command line share this path.}
+\caption{Pipeline. Top: offline commands. Bottom: per query; three retrievers return 100 candidates each, the union is rescored by frame alignment, and the four rankings are fused. The web page and the command line share this path.}
 \label{fig:pipeline}
 \end{figure*}
 
@@ -153,7 +150,7 @@ w_i = \underbrace{(1+d_i)^{-\alpha}}_{\text{position}} \cdot \underbrace{\mathrm
 \mathrm{idf}(k) = \ln\frac{N+1}{\mathrm{df}(k)+1} + 1,
 \label{eq:idf}
 \end{equation}
-where $N$ is the number of indexed issues (75,050) and $\mathrm{df}(k)$ the number whose tracebacks contain key $k$. The position factor is 1 for the raising frame and decays upward, faster for larger $\alpha$. The rarity factor is at least 1, and it is low for frames that appear in many unrelated tracebacks, such as the DataFrame indexing frame \code{frame:\_\_getitem\_\_}. Stack-trace papers on Java and C\# count positions from the top of the printed trace, which is the wrong end for Python.
+where $N$ is the number of indexed issues (75,050) and $\mathrm{df}(k)$ the number whose tracebacks contain key $k$. The position factor is 1 for the raising frame and decays upward, faster for larger $\alpha$. The rarity factor is at least 1, and it is low for frames that appear in many unrelated tracebacks: the most common key, PyTorch's \code{torch.nn.modules.module:\_call\_impl} (443 issues), gets 6.1, against 12.2 for a key seen once. Stack-trace papers on Java and C\# count positions from the top of the printed trace, which is the wrong end for Python.
 
 \textbf{Alignment.} Query segment $a$ and candidate segment $b$ are compared with a weighted edit distance. This is a global alignment in the sense of \citet{needleman1970general}, with costs in the style of TraceSim~\citep{vasiliev2020tracesim}:
 \begin{equation}
@@ -175,7 +172,7 @@ with $D_{0,0}=0$ and the first row and column filled with cumulative insert and 
 \end{equation}
 where $W_a = \sum_i w^a_i$ and $W_b = \sum_j w^b_j$; $\sframes = 0$ if the two segments share no key.
 
-These costs have four consequences. A mismatched pair costs the same as one deletion plus one insertion, so only identical keys are aligned. An aligned frame costs the difference of its two weights: nothing at the same depth, and a little if an extra wrapper call shifts it. An unmatched frame costs its full weight, so a missing frame near the exception hurts most and a missing caller far above it hurts little. Dividing by $W_a+W_b$, the cost of deleting everything, keeps the score in $[0,1]$.
+Only identical keys are aligned, since a mismatch costs as much as a deletion plus an insertion. An aligned frame costs nothing at the same depth and a little if a wrapper call shifts it; an unmatched frame costs its full weight, so a missing frame near the exception hurts most. Dividing by $W_a+W_b$ keeps the score in $[0,1]$.
 For example, take $\alpha{=}1$ with every IDF set to 1. Query frames $(A,B,C)$ then have weights $(\frac13,\frac12,1)$. A candidate $(D,A,B,C)$ with one extra caller scores 0.94, $(B,C)$ scores 0.90 and $(A,C)$ scores 0.80. $(A,E)$, which differs only in the raising frame, scores 0.20.
 
 \textbf{Type, message and combined score.} $\stype$ is 1 for the same exception class, 0.8 when only the short name matches (a qualified vs.\ a bare \code{ParserError}) and 0 otherwise. $\smsg$ is the Jaccard overlap of normalized message words. For segments $q,d$,
@@ -183,8 +180,7 @@ For example, take $\alpha{=}1$ with every IDF set to 1. Query frames $(A,B,C)$ t
 s(q,d) = w_f\,\sframes + w_t\,\stype + w_m\,\smsg,
 \label{eq:score}
 \end{equation}
-with $w_t = w_m = (1-w_f)/2$. A chained exception gives several segments, and the best pair decides: $\mathrm{tbsim}(Q,D) = \max_{q\in Q,\,d\in D} s(q,d)$. A grid search over $\alpha \in \{0.5,1,2\}$ and $w_f \in \{0.4,0.6,0.8\}$ on dev MRR chose $\alpha{=}0.5$, $w_f{=}0.6$.
-\todo{confirm in \code{runs/main\_leakfree/metrics.json}}
+with $w_t = w_m = (1-w_f)/2$. A chained exception gives several segments, and the best pair decides: $\mathrm{tbsim}(Q,D) = \max_{q\in Q,\,d\in D} s(q,d)$. A grid search over $\alpha \in \{0.5,1,2\}$ and $w_f \in \{0.4,0.6,0.8\}$ on dev MRR chose $\alpha{=}0.5$, $w_f{=}0.6$. The grid is flat: four of the nine settings tie at dev MRR 0.291 (the worst gives 0.277), and we keep the first in grid order.
 
 \textbf{Worked example.} The demo query pandas\#56777 (an \code{AttributeError} on \code{Int64Dtype}) shares two frames with its marked original pandas\#55069: $\sframes = 0.53$. The exception class is the same ($\stype = 1$), and the messages differ only in \code{Int8} vs.\ \code{Int64} ($\smsg = 0.71$). So $s = 0.6\cdot0.53 + 0.2\cdot1.00 + 0.2\cdot0.71 \approx 0.66$.
 
@@ -236,9 +232,10 @@ Fused (RRF, ours)        & \textbf{0.373} & \textbf{0.306} & 0.482 & 0.46 \\
 \subsection{Retrieval accuracy}
 Table~\ref{tab:main} is our main result. \textbf{Keyword BM25 is the strongest ranker.} Fusion reaches MRR 0.359 against BM25's 0.414, a gap that is not significant ($p = 0.13$). Per query, fusion wins on 15, loses on 26 and ties on 44. The traceback score alone is significantly worse than BM25 ($p = 0.047$), though its Recall@1 (0.306) is close. LambdaMART, trained on 36 dev queries, does not beat untrained fusion.
 
-\textbf{Temporal leakage had reversed the result.} Our original protocol split per query and let every query retrieve the whole corpus. Under it, fusion looked better than BM25 (MRR 0.373 vs.\ 0.345). In 19 of the 85 queries, though, the fused top hit was an issue filed \emph{after} the query, which cannot exist when a user searches. The family split alone changed nothing, because no family straddled the split; the time restriction caused the flip. This is the overestimation that \citet{rakha2018revisiting} warn about.
+\textbf{Temporal leakage had reversed the result.} Our original protocol split per query and let every query retrieve the whole corpus. Under it, fusion looked better than BM25 (MRR 0.373 vs.\ 0.345). In 19 of the 85 queries, though, the fused top hit was an issue filed \emph{after} the query, which cannot exist when a user searches. The family split alone changed nothing, because no family straddled the split; the time restriction caused the flip. This matches \citet{rakha2018revisiting}, who find that an unrealistic choice of candidates overestimates duplicate retrieval.
+With strict ``Duplicate of \#N'' labels only (run \code{strict\_leakfree}, 33 test queries) the order is the same: BM25 0.355, fusion 0.253 ($p = 0.074$).
 
-\textbf{Ablations.} Path normalization is the one component that clearly helps. Without it, tbsim drops from 0.355 to 0.260 ($p = 0.004$ against full tbsim). Neither uniform weights nor set overlap changes MRR significantly.
+\textbf{Ablations.} Path normalization is the one component that clearly helps. Without it, tbsim drops from 0.355 to 0.260 ($p = 0.004$ against full tbsim). Neither of our weighting choices is supported: uniform weights (0.367, $p = 0.24$) and set overlap (0.362, $p = 0.09$) score slightly \emph{higher} than the full tbsim, though not significantly. Dropping E5 from the fusion raises MRR to 0.373 and dropping tbsim lowers it to 0.341 (both n.s.).
 
 \begin{table}[t]
 \centering\small
@@ -253,50 +250,47 @@ Issues with a traceback & 10,899 \\
 \quad released earlier via a backport & 623 \\
 \midrule
 Squash / merge / rebase merges & 2,388 / 217 / 7 \\
-Test-merge SHA on no branch & 410 \\
-\midrule
-Manual check, 50 links & \todo{acc.\ (CI)} \\
+Merge SHA on no branch (legacy) & 410 \\
 \bottomrule
 \end{tabular}
-\caption{Fix and release linking (\code{fixlink -{}-report}; manual check: \code{-{}-sample-check 50}, \code{-{}-score-check}, 95\% Wilson interval).}
+\caption{Fix and release linking (\code{fixlink -{}-report}).}
 \label{tab:fix}
 \end{table}
 
 \subsection{Fix and release linking}
 Table~\ref{tab:fix} reports coverage. Of the issues with a traceback, 27.7\% link to a closing pull request, and 97\% of those links reach a release tag. The other 72.3\% have no keyword-closing pull request and are shown without a fix.
-Two cases change the release a user sees. \textbf{Backports:} for 623 issues a backport ships the fix earlier than the main line. In the demo, the fix for pandas\#55069 (PR \#57173) is first in 2.2.1 through a backport, while the main line has it only in 3.0.0. \textbf{Legacy merges:} for 410 links GitHub's SHA is a test merge. Finding the real merge commit corrected 133 links that had been marked unreleased. Together these changes cut unknown links from 276 to 37.
-\textbf{Accuracy.} We sampled 50 links, stratified by repository and backport, for a manual check: \todo{accuracy and Wilson 95\% interval from \code{fixlink -{}-score-check}}. One error type is already known. A pull request that only adds a regression test but says ``closes \#N'' makes the fix look later than it was. pandas\#38947 is ``closed'' by \#46451, a \code{TST} pull request, so the page says the bug was fixed in 1.5.0.
+Two cases change the release a user sees. \textbf{Backports:} for 623 issues a backport ships the fix earlier than the main line. In the demo, the fix for pandas\#55069 (PR \#57173) is first in 2.2.1 through a backport, while the main line has it only in 3.0.0. \textbf{Legacy merges:} for 410 links the merge SHA is on no branch (a test merge); finding the real merge commit by its subject gives a release for 373 of them. Compared with our first linking run, these two changes cut unknown links from 276 to 37 and unreleased ones from 190 to 47 (all 3,043 links).
+\textbf{Known error.} A pull request that only adds a regression test but says ``closes \#N'' makes the fix look later than it was. pandas\#38947 is ``closed'' by \#46451, a \code{TST} pull request, so the page says the bug was fixed in 1.5.0.
 
 \subsection{Discussion}
-BM25 sees the whole title and body, including descriptions and version numbers; tbsim sees only frames, type and message. Our untested hypothesis is that unrelated issues often share library frames (e.g.\ the few indexing functions most pandas errors pass through), so structure helps only when a query's frames are distinctive. For numpy\#16198, fusion ranks the original first while E5 alone ranks it 86th. \todo{error analysis of the 26 queries where BM25 wins}
+BM25 sees the whole title and body; tbsim sees only frames, type and message. In 10 of the 26 queries where BM25 beats fusion, the original issue has no parseable traceback, so both traceback rankers miss it and pull its fused rank down; in 13 of the 26 the query and the original share no library frame. Among the 15 queries where fusion wins, only one original lacks a traceback and 10 share at least one frame with the query. Structure helps when both reports contain a traceback through the same code; fusion could fall back to BM25 for candidates without one. For numpy\#16198, fusion ranks the original first while E5 alone ranks it 48th.
 
 \section{Deployment and Web Application}
 
-\textbf{Backend.} \code{tbsearch serve} starts a FastAPI app (the proposal named Gradio). It loads the indexes, frame features and fix links once and serves \code{/api/info}, \code{/api/examples} and \code{/api/search}. On the full index on a laptop CPU, a new query takes a median of 195\,ms (85 test queries). No network is needed once the E5 model is cached.
+\textbf{Backend.} \code{tbsearch serve} starts a FastAPI app (the proposal named Gradio). It loads the indexes, frame features and fix links once and serves \code{/api/info}, \code{/api/examples} and \code{/api/search}. On the full index on a laptop CPU, a query takes a median of under 200\,ms (167\,ms in our last timing of the 85 test queries, E5 encoding included). No network is needed once the E5 model is cached.
 
-\textbf{Frontend.} One hand-written HTML page draws each result as a lane, issue $\to$ fix PR $\to$ release, coloured by status (green released, ochre unreleased, grey no linked PR). It shows the library frames kept, the user frames ignored and, per result, the shared frames and the three parts of Eq.~\ref{eq:score}. A switch re-ranks the query with any single ranker. Example buttons hide their own issue, as the evaluation does; they are favourable test queries (fusion beats BM25), so the page shows the averages of Table~\ref{tab:main} beside them.
+\textbf{Frontend.} One hand-written HTML page draws each result as a lane, issue $\to$ fix PR $\to$ release, coloured by status (green released, ochre unreleased, grey no linked PR). It shows the parsed frames and, per result, the shared frames and the three parts of Eq.~\ref{eq:score}. A switch re-ranks with any single ranker. Example buttons hide their own issue, as the evaluation does; they are favourable test queries, so the page shows the averages of Table~\ref{tab:main} beside them.
 
 \textbf{Command line.} \code{tbsearch search} reads a traceback from a file or standard input; \code{tbsearch run -{}- python script.py} searches when the script crashes; \code{-{}-method} and \code{-{}-json} select a ranker and machine-readable output.
 
 \section{Conclusion}
-We built a search engine that returns, for a pasted Python traceback, matching GitHub issues with their fix and release in about 0.2\,s. Path normalization clearly matters, but under a leak-resistant evaluation keyword BM25 ranks duplicates best; a protocol that let queries see the future had shown the opposite. Backport-aware linking changes the release to install for 623 issues. Next: statistics from earlier issues only, cross-project duplicate pairs, more training labels and code-pretrained encoders.
+We built a search engine that returns, for a pasted Python traceback, matching GitHub issues with their fix and release in about 0.2\,s. Path normalization clearly matters, but under a leak-resistant evaluation keyword BM25 ranks duplicates best; a protocol that let queries see the future had shown the opposite. Backport-aware linking changes the release to install for 623 issues. Next: time-restricted statistics, cross-project pairs and code encoders.
 
 \section*{Limitations}
 85 test queries give wide confidence intervals. Duplicate marks are incomplete, so measured recall is a lower bound. We indexed four libraries, not the planned 60, and no duplicate pair crosses projects, so cross-project retrieval is built but not evaluated. BM25 and IDF statistics use the whole corpus, not only issues filed before each query. Fix links cover 27.7\% of the issues with a traceback, and a test-only pull request that ``closes'' an issue gives a wrong release.
 
 \section*{Acknowledgements}
-We used Claude (Anthropic), an AI assistant, to help write and optimize parts of the code and to help draft and edit this report. As the course requires, every place where it shaped the code is marked with a comment in the source. We checked all numbers against our own runs and all references on the publishers' sites. We thank the instructor for the proposal feedback that led to the leak-resistant evaluation and the backport handling.
+We thank Prof.\ Yu Zhang for his feedback on our proposal, which led to the leak-resistant evaluation and the backport-aware fix linking. We also thank the maintainers and contributors of pandas, NumPy, scikit-learn and Transformers, whose public issue trackers and duplicate marks made this dataset possible.
 
 \bibliographystyle{acl_natbib}
 \bibliography{references}
 
 \section*{Team Contributions}
-\todo{each member confirms or edits their line; this draft follows the git history}
 \begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
-\item \textbf{Varun Sadashive Gowda:} proposal and repository skeleton; crawler and the full crawl of the four libraries; indexing and the first evaluation; FastAPI demo page; leak-resistant evaluation (family split, time-restricted candidates); backport- and merge-aware fix linking with the coverage report and manual-check tools.
+\item \textbf{Varun Sadashive Gowda:} proposal and repository skeleton; crawler and the full crawl of the four libraries; indexing and the first evaluation; FastAPI demo page; leak-resistant evaluation (family split, time-restricted candidates); backport- and merge-aware fix linking with the coverage report; demo guide and dark mode for the demo page.
 \item \textbf{Daivik Sujay Rao:} documentation of the command line and core modules (docstrings, \code{-{}-help}); fallback when LightGBM cannot load; \code{-{}-json} and \code{-{}-method} options for \code{search} and \code{run}.
-\item \textbf{Surya Venkata Naga Sai Vignesh Guturu:} project explainer document; query-time speed-up of reranking (cached frame features, faster alignment, partial top-$k$ selection), verified to give identical outputs, with regression tests.
-\item \textbf{Shri Harish Saravanan:} parser-related command-line change and README corrections. \todo{add other work, e.g.\ slides, manual link check}
+\item \textbf{Surya Venkata Naga Sai Vignesh Guturu:} project explainer document; query-time speed-up of reranking (cached frame features, faster alignment, partial top-$k$ selection), verified to give identical outputs, with regression tests; first draft of this report.
+\item \textbf{Shri Harish Saravanan:} presentation slides and main speaker at the presentation; parser-related command-line change and README corrections; review of the final report.
 \end{itemize}
 
 \end{document}

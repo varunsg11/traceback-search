@@ -1,0 +1,9 @@
+# Normalize text files to LF in the repository.
+* text=auto
+
+# Binary files: never convert line endings (CRLF conversion corrupts PDFs).
+*.pdf binary
+*.png binary
+*.jpg binary
+*.npy binary
+*.pkl binary

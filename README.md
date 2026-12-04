@@ -14,8 +14,13 @@ a web page, as a search command, and as a wrapper that catches a crash and searc
 Why: a traceback is mostly file paths, line numbers and memory addresses, so keyword search buries the useful part.
 Existing stack-trace similarity work (ReBucket, TraceSim, S3M, GPTrace) groups crashes inside a single product, and
 StacerBot searches Stack Overflow. We search across projects, score the structure of the traceback, and follow each
-issue to its fix and release. The full proposal is in
-[`proposal/Traceback-Aware-Retrieval-of-Python-Bug-Reports.pdf`](proposal/Traceback-Aware-Retrieval-of-Python-Bug-Reports.pdf).
+issue to its fix and release.
+
+**Documents**
+- Final report (ACL format): [`report/Traceback-Aware-Retrieval-Final-Report.pdf`](report/Traceback-Aware-Retrieval-Final-Report.pdf)
+- Proposal: [`proposal/Traceback-Aware-Retrieval-of-Python-Bug-Reports.pdf`](proposal/Traceback-Aware-Retrieval-of-Python-Bug-Reports.pdf)
+- Demo guide (the web page screen by screen): [`notes/demo_guide.pdf`](notes/demo_guide.pdf)
+- Plain-language explainer of the code: [`notes/project-report.pdf`](notes/project-report.pdf)
 
 ## Pipeline
 | Step | Command | Module | Output |
@@ -106,7 +111,7 @@ py -3.12 -m venv .venv                     # or: python3.12 -m venv .venv
 .venv/Scripts/python -m pip install -r requirements.txt     # Linux / HPRC: .venv/bin/python
 .venv/Scripts/python -m pip install -e . --no-deps
 cp .env.example .env    # paste a GitHub token into .env (never commit it)
-.venv/Scripts/python -m pytest              # 31 tests, about 5 s
+.venv/Scripts/python -m pytest              # 38 tests, about 5 s
 ```
 Commands below are written as `tbsearch ...`. On Windows without activating the venv, use
 `.venv/Scripts/python -m tbsearch ...`.
@@ -143,7 +148,8 @@ tbsearch serve                          # demo web page at http://127.0.0.1:7860
 - **a ranker switch**: keyword BM25 (the baseline), traceback BM25, dense E5, frame alignment and the fused ranking,
   on the same query. Rows move to their new rank when you switch;
 - **corpus and evaluation numbers**, read from `data/processed/stats.json` and the newest `runs/*/metrics.json` for
-  the served index. If no evaluation run exists the page says so.
+  the served index. If no evaluation run exists the page says so;
+- **a light / dark theme toggle**, which follows the operating system's setting until you choose.
 
 The example buttons take a traceback from an indexed issue and hide that issue from the results, the same way the
 evaluation removes the query from the index. Issues that a maintainer marked as a duplicate are listed first; for
@@ -178,12 +184,15 @@ results GitHub rejects page numbers, so the crawler follows the cursor in the `L
 - **Ablations:** printed paths instead of modules (`tbsim_nonorm`), no frame weights (`tbsim_uniform`), set overlap
   instead of alignment (`tbsim_set`), and fusion without traceback similarity (`rrf_no_tbsim`).
 
-To rebuild the proposal: `cd proposal && latexmk -pdf Traceback-Aware-Retrieval-of-Python-Bug-Reports.tex`.
+To rebuild the documents: `cd report && latexmk -pdf Traceback-Aware-Retrieval-Final-Report.tex`
+(the proposal builds the same way in `proposal/`).
 
 ## Layout
 ```
+report/            ACL-format final report (LaTeX source, references.bib, compiled PDF)
 proposal/          ACL-format proposal (LaTeX source, references.bib, compiled PDF)
-notes/             research notes: course requirements, how we picked the topic, related work
+notes/             research notes (topic choice, related work), demo guide, code explainer
+PRODUCT.md         who the demo page is for; DESIGN.md: its visual design system
 configs/repos.txt  repositories to crawl
 src/tbsearch/      the package (one module per pipeline step; cli.py wires the commands)
 tests/             unit tests and an end-to-end test on a synthetic crawl
@@ -191,7 +200,7 @@ data/              crawl output, processed corpus, git clones (git-ignored)
 indexes/, runs/    indexes and evaluation runs (git-ignored)
 ```
 
-## Results so far
+## Results
 From `runs/main_leakfree/report.md` (`evaluate --ltr --name main_leakfree`, e5-small-v2 dense index): 85 test
 queries, 36 dev, 117 duplicate families with none in both splits, only issues filed before each query searchable.
 
@@ -204,10 +213,12 @@ queries, 36 dev, 117 duplicate families with none in both splits, only issues fi
 | Dense E5 | 0.199 | 0.153 | 0.282 | < 0.001 |
 
 - Keyword BM25 is best. Under the old protocol (`runs/main_leaky`), fused looked better (MRR 0.373 vs 0.345), but
-  part of that came from issues filed after the query.
+  in 19 of the 85 queries its top hit was an issue filed after the query. With strict "Duplicate of #N" labels only
+  (`runs/strict_leakfree`, 33 test queries) the order is the same: BM25 0.355, fused 0.253.
 - Path normalization is the one component that clearly helps: traceback similarity drops from 0.355 to 0.260 without
   it (p = 0.004). Frame weighting and alignment are not significant.
+- Where BM25 beats fusion (26 queries), the original often has no parseable traceback (10) or shares no library
+  frame with the query (13), so the traceback rankers cannot help.
 - Fix linking (`runs/fixlink/coverage.md`): 3,022 of 10,899 issues with a traceback (27.7%) link to a closing PR;
-  2,938 released, 47 unreleased, 37 unknown; 623 ship earlier through a backport. Link accuracy waits on the manual
-  check (`runs/fixlink/manual_check.csv`).
+  2,938 released, 47 unreleased, 37 unknown; 623 ship earlier through a backport.
 

@@ -91,9 +91,12 @@
   - Each row concatenates a conversation and masks comment authors.
   - Released Dec 2022 with SantaCoder.
 
-## Open questions for week 1
-- Which repos in `configs/repos.txt` use GitHub Issues for bugs, and what share of their issues contain a parseable traceback?
-- The exact REST timeline event names for duplicates and closing pull requests, and how to find the earliest release tag
-  that contains a commit (compare API).
-- How many duplicate pairs we get per repo, and whether both issues in a pair have tracebacks. This sets the test-set size.
-- How often the "original" issue lives in a different repo from the duplicate (cross-repo duplicates).
+## Week-1 questions, answered (full crawl of pandas, NumPy, scikit-learn, Transformers)
+- **Share of issues with a parseable traceback:** 12.0% (scikit-learn) to 17.3% (NumPy), 14.5% overall
+  (10,899 of 75,050). We crawled 4 of the 58 repositories in `configs/repos.txt`.
+- **Duplicate labels:** we read maintainers' "Duplicate of #N" comments (and unhedged "closing as duplicate of #N"
+  comments) instead of timeline events. Releases come from local treeless clones (`git rev-list` per tag), not from
+  the compare API, so they cost no API calls.
+- **Test-set size:** 121 usable pairs (47 strict + 74 closing). Most marks are dropped because the duplicate has no
+  traceback (911).
+- **Cross-repo duplicates:** none among the 121 pairs, so cross-project retrieval is built but not evaluated.
